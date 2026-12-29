@@ -1,0 +1,1759 @@
+</script>
+<script>
+/* KPSC Master Question Bank: core app (data, storage, router, dashboard, subjects, practice, test, search) */
+{
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+const fmt = n => Number(n).toLocaleString('en-IN');
+const FAM = {POL: 'pol', IH: 'his', KH: 'his', AC: 'his', IG: 'geo', KG: 'geo', WG: 'geo', IE: 'eco', KE: 'eco', IGS: 'eco', KGS: 'eco', SCI: 'sci', ENV: 'sci', COMP: 'sci', MATH: 'apt', REAS: 'apt', GK: 'gk', CA: 'gk', SOC: 'gk', ENG: 'gk', KAN: 'gk', MISC: 'gk'};
+const FAMNAME = {pol: 'Polity', his: 'History and culture', geo: 'Geography', eco: 'Economy and schemes', sci: 'Science, environment, computers', apt: 'Maths and reasoning', gk: 'GK, current affairs, society'};
+const famColor = code => `var(--f-${FAM[code] || 'gk'})`;
+const VIEWS = ['dashboard', 'subjects', 'quiz', 'test', 'search', 'analytics', 'reports', 'scanner'];
+const LS = 'kpsc-master-qb-v1';
+
+const App = window.QB = {qs: [], byId: {}, meta: null, st: null, view: 'dashboard', session: null, test: null, RENDER: {}, $, $$, esc, fmt, famColor, FAM, FAMNAME};
+
+/* ---------- storage ---------- */
+function blankStore() { return {attempts: {}, review: {}, sessions: [], settings: {lang: 'en', theme: 'dark'}}; }
+function loadStore() {
+  try {
+    const s = JSON.parse(localStorage.getItem(LS));
+    if (s && s.attempts) {
+      const st = Object.assign(blankStore(), s, {settings: Object.assign(blankStore().settings, s.settings || {})});
+      /* old files had an "auto" theme that always looked dark */
+      if (st.settings.theme !== 'light') st.settings.theme = 'dark';
+      if (!['en', 'kn', 'both'].includes(st.settings.lang)) st.settings.lang = 'en';
+      return st;
+    }
+  } catch (e) {}
+  return blankStore();
+}
+
+/* ---------- board-aware labels ---------- */
+const boardName = () => App.board || 'KPSC';
+function paperOf(code) { return (App.meta && App.meta.papers || []).find(p => p.code === code); }
+/* short label for one paper, e.g. "KPSC 510 · 2023" or "KEA · BMTC 2024" */
+function paperLabel(code) {
+  const p = paperOf(code);
+  if (boardName() === 'KEA') return 'KEA · ' + (p ? p.title : code);
+  return 'KPSC ' + code + (p ? ' · ' + p.year : '');
+}
+function paperTitle(code) {
+  const p = paperOf(code);
+  if (boardName() === 'KEA') return 'KEA ' + (p ? p.title : code);
+  return `KPSC ${code} paper${p ? ' (' + p.year + ')' : ''}`;
+}
+/* the question text in the language the student picked */
+function qText(q) {
+  const L = App.st.settings.lang;
+  if (L === 'kn') return q.question_kn || q.question || '';
+  return q.question || q.question_kn || '';
+}
+function optFor(q, k) {
+  const L = App.st.settings.lang;
+  const en = (q.options || {})[k] || '', kn = (q.options_kn || {})[k] || '';
+  return L === 'kn' ? (kn || en) : (en || kn);
+}
+Object.assign(App, {paperLabel, paperTitle, qText, optFor, boardName});
+function persist() { try { localStorage.setItem(LS, JSON.stringify(App.st)); } catch (e) {} }
+App.persist = persist;
+App.st = loadStore();
+
+function recordAttempt(q, choice) {
+  const a = App.st.attempts[q.question_id] || {n: 0, nc: 0};
+  a.n++; a.last = choice; a.t = Date.now();
+  if (q.correct_answer) { a.correct = choice === q.correct_answer; if (a.correct) a.nc++; } else a.correct = null;
+  App.st.attempts[q.question_id] = a;
+}
+function stats(list) {
+  let att = 0, ok = 0, no = 0, nokey = 0;
+  for (const q of list) {
+    const a = App.st.attempts[q.question_id];
+    if (!a) continue;
+    att++;
+    if (a.correct === true) ok++; else if (a.correct === false) no++; else nokey++;
+  }
+  return {total: list.length, att, ok, no, nokey, un: list.length - att, acc: (ok + no) ? Math.round(ok * 100 / (ok + no)) : null};
+}
+App.stats = stats;
+
+/* ---------- ui helpers ---------- */
+let toastT;
+function toast(msg) { const t = $('#toast'); t.textContent = msg; t.classList.add('on'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('on'), 2600); }
+App.toast = toast;
+function modal(title, bodyHTML, actions) {
+  const m = $('#modal');
+  $('#modalTitle').textContent = title;
+  $('#modalBody').innerHTML = bodyHTML;
+  const box = $('#modalActions'); box.innerHTML = '';
+  (actions || [{label: 'Close'}]).forEach(a => {
+    const b = document.createElement('button');
+    b.className = 'btn ' + (a.cls || 'alt'); b.type = 'button'; b.textContent = a.label;
+    b.addEventListener('click', () => { if (!a.keep) closeModal(); if (a.fn) a.fn(); });
+    box.appendChild(b);
+  });
+  m.hidden = false;
+  const f = box.querySelector('button'); if (f) f.focus();
+}
+function closeModal() { $('#modal').hidden = true; }
+App.modal = modal; App.closeModal = closeModal;
+$('#modal').addEventListener('click', e => { if (e.target.id === 'modal') closeModal(); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('#modal').hidden) closeModal(); });
+
+/* downloads: platform capability first, then a normal browser download, then copy */
+let DL = null;
+try { if (window.claude && window.claude.use) window.claude.use('downloads').then(d => { DL = d; }).catch(() => {}); } catch (e) {}
+async function saveFile(name, text, mime) {
+  const isBlob = text instanceof Blob;
+  if (DL) {
+    try { await DL.save({filename: name, data: text}); toast('Saved ' + name); return; }
+    catch (e) { if (e && e.code === 'declined') { toast('Download cancelled'); return; } }
+  }
+  try {
+    const blob = isBlob ? text : new Blob([text], {type: mime || 'application/json'});
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name;
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 30000);
+  } catch (e) {}
+  if (isBlob) return;
+  const big = text.length > 300000;
+  modal('Save ' + name, `<p class="small">If no download started, copy the contents below and save them as <b>${esc(name)}</b>.${big ? ' This file is large; the box shows the first part only, but Copy takes all of it.' : ''}</p><div class="field"><textarea readonly>${esc(big ? text.slice(0, 300000) : text)}</textarea></div>`,
+    [{label: 'Copy all', cls: 'yellow', keep: true, fn: () => { navigator.clipboard.writeText(text).then(() => toast('Copied'), () => toast('Copy was blocked by the viewer')); }}, {label: 'Close'}]);
+}
+/* offline HTML: one file that opens in any browser without a server */
+const HTML_FILES = {
+  full: {path: 'downloads/KPSC_Master_Question_Bank.html', name: 'KPSC_Master_Question_Bank.html', size: '17 MB'},
+  lite: {path: 'downloads/KPSC_Master_Question_Bank_lite.html', name: 'KPSC_Master_Question_Bank_lite.html', size: '2 MB'}};
+async function downloadHTML(kind) {
+  const f = HTML_FILES[kind];
+  toast('Preparing ' + f.name + ' (' + f.size + ')');
+  let blob;
+  try { const r = await fetch(f.path); if (!r.ok) throw new Error(r.status); blob = await r.blob(); }
+  catch (e) { toast('Could not load the HTML file. Check the connection and try again.'); return; }
+  saveFile(f.name, new Blob([blob], {type: 'text/html'}));
+}
+function openHTMLDownload() {
+  modal('Download as one HTML file', `<p>Get the full question bank as one HTML file. Open it in any browser. It works without internet and without a server.</p>
+    <ul class="small"><li><b>Full file (${HTML_FILES.full.size}):</b> all 1,500 questions, answers, practice, tests, analytics and the original scan images.</li>
+    <li><b>Lite file (${HTML_FILES.lite.size}):</b> the same, but without the scan images. Good for phones.</li></ul>
+    <p class="small muted">Progress is saved in the browser that opens the file. Use Export progress on the Reports &amp; data tab to move it.</p>`,
+    [{label: 'Full file with scans (' + HTML_FILES.full.size + ')', cls: 'yellow', fn: () => downloadHTML('full')},
+     {label: 'Lite file (' + HTML_FILES.lite.size + ')', fn: () => downloadHTML('lite')},
+     {label: 'Cancel'}]);
+}
+App.downloadHTML = downloadHTML; App.openHTMLDownload = openHTMLDownload;
+App.saveFile = saveFile;
+
+/* ---------- scans ---------- */
+function scanHTML(ref, label) {
+  if (!ref || window.QB_NO_SCANS) return '';
+  const [file, y, h, w] = ref; const x = ref[4] || 0;
+  const sp = App.meta && App.meta.sprites && App.meta.sprites[file]; if (!sp) return '';
+  const W = sp[0], H = sp[1];
+  /* explicit width and height so the image has its real box before it loads (a zero-height image far above the view never loads) */
+  return `<div class="scan-wrap">${label ? `<div class="scan-label">${esc(label)}</div>` : ''}<div class="scan" style="aspect-ratio:${w}/${h};max-width:${Math.round(w * 0.85)}px"><img decoding="async" alt="${esc(label || 'Original scan')}" src="${(window.QB_SCANS && window.QB_SCANS[file]) || 'scans/' + file}" style="width:${(W / w * 100).toFixed(3)}%;height:${(H / h * 100).toFixed(3)}%;left:-${(x / w * 100).toFixed(4)}%;top:-${(y / h * 100).toFixed(4)}%"></div></div>`;
+}
+App.scanHTML = scanHTML;
+
+/* ---------- question card ---------- */
+function langMode() { return App.st.settings.lang; }
+const LAB = l => `<span class="lab">${esc(l)}</span>`;
+function stmtHTML(f, kn) {
+  const attr = kn ? ' class="kn" lang="kn"' : '';
+  return `${f.lead ? `<p class="qtext"${attr}>${esc(f.lead)}</p>` : ''}
+    <ul class="stmts"${kn ? ' lang="kn"' : ''}>${f.items.map(([l, t]) => `<li>${LAB(l)}<span>${esc(t)}</span></li>`).join('')}</ul>
+    ${f.tail ? `<p class="qtext qtail"${attr}>${esc(f.tail)}</p>` : ''}`;
+}
+/* a match or pairs table. "a" is the main language; "b" (optional) is the second language,
+   shown under the main text in each cell, so one table carries both languages */
+function matchHTML(a, aKn, b) {
+  const kn = ' class="kn" lang="kn"';
+  const heads = x => x.h || (x.k === 'pairs' ? ['Pair I', 'Pair II'] : ['List I', 'List II']);
+  const L = a.L || [], R = a.R || [], BL = (b && b.L) || [], BR = (b && b.R) || [];
+  const n = Math.max(L.length, R.length);
+  const ha = heads(a), hb = b ? heads(b) : null;
+  const txt = (t, isKn, sub) => `<span${sub ? ` class="sub${isKn ? ' kn' : ''}"${isKn ? ' lang="kn"' : ''}` : (isKn ? kn : '')}>${esc(t)}</span>`;
+  const cell = (it, itb) => {
+    if (!it) return '';
+    let s = txt(it[1], aKn, false);
+    if (itb && itb[1] && itb[1] !== it[1]) s += txt(itb[1], !aKn, true);
+    return `${it[0] ? LAB(it[0]) : ''}<div class="mtx">${s}</div>`;
+  };
+  const head = i => esc(ha[i]) + (hb && hb[i] && hb[i] !== ha[i] ? `<span class="sub${aKn ? '' : ' kn'}"${aKn ? '' : ' lang="kn"'}>${esc(hb[i])}</span>` : '');
+  const p = (t, isKn, cls) => `<p class="qtext${cls}${isKn ? ' kn' : ''}"${isKn ? ' lang="kn"' : ''}>${esc(t)}</p>`;
+  const para = (key, cls) => (a[key] ? p(a[key], aKn, cls) : '') + (b && b[key] && b[key] !== a[key] ? p(b[key], !aKn, cls) : '');
+  let rows = '';
+  for (let i = 0; i < n; i++) rows += `<tr><td>${cell(L[i], BL[i])}</td><td>${cell(R[i], BR[i])}</td></tr>`;
+  return `${para('lead', '')}
+    <div class="mtable-wrap"><table class="mtable"><thead><tr><th>${head(0)}</th><th>${head(1)}</th></tr></thead><tbody>${rows}</tbody></table></div>
+    ${para('tail', ' qtail')}`;
+}
+function stemHTML(q) {
+  const L = langMode(), out = [];
+  const f = q.fmt, fk = q.fmt_kn;
+  const showEn = q.question && (L !== 'kn' || !q.question_kn);
+  const showKn = q.question_kn && (L !== 'en' || !q.question);
+  if (f && (f.k === 'match' || f.k === 'pairs')) {
+    const knTable = fk && (fk.k === 'match' || fk.k === 'pairs');
+    if (knTable && L === 'kn') out.push(matchHTML(fk, true, null));
+    else if (knTable && L === 'both') out.push(matchHTML(f, false, fk));
+    else out.push(matchHTML(f, false, null));
+    if (!knTable && showKn && L !== 'en') out.push(`<details class="kn-raw"><summary>Kannada text (OCR, not checked)</summary><p class="qtext kn" lang="kn">${esc(q.question_kn)}</p></details>`);
+    return out.join('');
+  }
+  if (showEn) out.push(f && f.k === 'stmt' ? stmtHTML(f, false) : `<p class="qtext">${esc(q.question)}</p>`);
+  if (showKn) out.push(fk && fk.k === 'stmt' ? stmtHTML(fk, true) : `<p class="qtext kn" lang="kn">${esc(q.question_kn)}</p>`);
+  if (!out.length) out.push('<p class="qtext muted">No text could be extracted. Read the original scan below.</p>');
+  return out.join('');
+}
+function codeHTML(q, k) {
+  const c = q.fmt && q.fmt.codes; if (!c) return null;
+  const row = c.rows[+k - 1]; if (!row || !row.length) return null;
+  return `<span class="codes">${row.map((t, i) => `<span class="code"><b>${esc(c.head[i])}</b><i aria-hidden="true">→</i>${esc(t)}</span>`).join('')}</span>`;
+}
+function optText(q, k) {
+  const L = langMode();
+  const code = codeHTML(q, k);
+  if (code) return code;
+  const en = (q.options || {})[k] || '', kn = (q.options_kn || {})[k] || '';
+  const parts = [];
+  if ((L !== 'kn' || !kn) && en) parts.push(`<span>${esc(en)}</span>`);
+  if ((L !== 'en' || !en) && kn && kn !== en) parts.push(`<span class="kn" lang="kn">${esc(kn)}</span>`);
+  if (!parts.length) parts.push('<span class="muted">(not readable in OCR, see scan)</span>');
+  return parts.join('');
+}
+function pathHTML(q) {
+  return `<div class="qpath"><span class="dot" style="background:${famColor(q.subject_code)}"></span> ${esc(q.subject)} › ${esc(q.section)} › ${esc(q.topic)} › ${esc(q.subtopic)}</div>`;
+}
+function needsScan(q) { return !!(q.scan && (q.fig || (String(q.verification_status || '').startsWith('OCR') && !q.transcribed && !q.opts_checked))); }
+App.needsScan = needsScan;
+/* which language of this question was made by machine translation, if any */
+function mtNote(q) {
+  if (!q.mt_side) return '';
+  const L = langMode();
+  const shown = L === 'both' || L === q.mt_side;
+  if (!shown) return '';
+  const name = q.mt_side === 'kn' ? 'Kannada' : 'English';
+  return `<span class="chip mt" title="The paper printed this question only in ${q.mt_side === 'kn' ? 'English' : 'Kannada'}. The ${name} text was made by machine translation, so check key terms.">${name}: machine translation</span>`;
+}
+function chipsHTML(q) {
+  const c = [`<span class="chip">${esc(q.board === 'KEA' ? 'KEA · ' + q.paper_title : 'KPSC ' + q.paper_code + ' · ' + q.exam_year)}${q.original_question_number ? (' · Q' + q.original_question_number) : ''}</span>`,
+    `<span class="chip">${esc(q.difficulty)}</span>`, `<span class="chip">${esc(q.question_type)}</span>`];
+  if (q.duplicate_status) c.push(`<span class="chip warn">Repeated question</span>`);
+  if (q.transcribed || q.opts_checked) c.push(`<span class="chip ok">Checked against scan</span>`);
+  else if (needsScan(q)) c.push(`<span class="chip warn" title="${esc((q.flags || []).join('; '))}">OCR check: compare with scan</span>`);
+  if (q.ocr_garbled) c.push(`<span class="chip warn" title="The OCR joined parts of more than one question here. Read it with the printed paper.">OCR text is jumbled</span>`);
+  const mt = mtNote(q); if (mt) c.push(mt);
+  if (App.st.review[q.question_id]) c.push(`<span class="chip warn">Marked for review</span>`);
+  return `<div class="qmeta">${c.join('')}</div>`;
+}
+function answerHTML(q, chosen) {
+  if (!q.correct_answer) {
+    if (q.board === 'KEA') return `<div class="answer"><b>No answer key.</b> The KEA papers carry no official answer key, so this question runs as practice. Your choice is saved but not marked right or wrong.</div>`;
+    return `<div class="answer"><b>No answer key.</b> The source papers carry no answer key, and this question could not be solved reliably from the text (often a figure or a table). Check the original scan.</div>`;
+  }
+  const ok = chosen ? chosen === q.correct_answer : null;
+  const verdict = ok === null ? '' : ok ? '<b class="good">Correct.</b> ' : '<b class="bad">Not correct.</b> ';
+  const code = codeHTML(q, String(q.correct_answer));
+  const txt = code ? code : `<span class="ans-txt">${optText(q, String(q.correct_answer))}</span>`;
+  return `<div class="answer ${ok === true ? 'is-ok' : ok === false ? 'is-no' : ''}">${verdict}Answer: <b>(${q.correct_answer})</b> ${txt}<br><span class="small muted">${esc(q.answer_source)} · confidence ${esc(q.answer_confidence)}. Verify against the official KPSC key before relying on it.</span>${q.explanation ? `<p>${esc(q.explanation)}</p>` : ''}</div>`;
+}
+function scansHTML(q) {
+  const s = q.scan || {}, out = [];
+  if (window.QB_NO_SCANS) return '<p class="muted small">This file does not include the scan images.</p>';
+  const L = langMode();
+  if (q.directions && q.directions.scan) out.push(scanHTML(q.directions.scan, 'Shared directions'));
+  const en = s.en ? [scanHTML(s.en, '')].concat(s.cont ? [scanHTML(s.cont, '')] : []) : [];
+  const kn = s.kn ? [scanHTML(s.kn, '')] : [];
+  if (L === 'en') out.push(...(en.length ? en : kn));
+  else if (L === 'kn') out.push(...(kn.length ? kn : en));
+  else out.push(...en, ...kn);
+  return out.length ? `<div class="scanbox">${out.join('')}</div>` : '<p class="muted small">No scan region recorded.</p>';
+}
+function optsLayout(q) {
+  if (q.fmt && q.fmt.codes) return 'grid2';
+  const L = langMode();
+  const vals = ['1', '2', '3', '4'].map(k => ((L === 'kn' ? (q.options_kn || {})[k] : (q.options || {})[k]) || ''));
+  const long = Math.max(...vals.map(v => v.length));
+  if (L === 'both' && q.options_kn && Object.keys(q.options_kn).length) return long <= 22 ? 'grid2' : '';
+  return long <= 34 ? 'grid2' : '';
+}
+/* mode: 'quiz' | 'test' | 'browse' */
+function qCard(q, o) {
+  o = o || {};
+  const chosen = o.chosen, revealed = o.revealed;
+  const opts = ['1', '2', '3', '4'].map(k => {
+    let cls = 'opt';
+    if (chosen === +k) cls += ' sel';
+    if (revealed && q.correct_answer) { if (+k === q.correct_answer) cls += ' right'; else if (chosen === +k) cls += ' wrong'; }
+    return `<li><button type="button" class="${cls}" data-opt="${k}" ${revealed && o.mode !== 'browse' ? 'disabled' : ''}><span class="bub">${k}</span><span class="ot">${optText(q, k)}</span></button></li>`;
+  }).join('');
+  const dirKn = q.directions && langMode() === 'kn' && q.directions.kn;
+  const dir = q.directions && (q.directions.text || q.directions.kn) ? `<div class="qdir"><b>Directions:</b> <span${dirKn ? ' class="kn" lang="kn"' : ''}>${esc(dirKn ? q.directions.kn : (q.directions.text || q.directions.kn))}</span></div>` : '';
+  const autoScan = o.scanOpen ?? needsScan(q);
+  const hasScan = q.scan || (q.directions && q.directions.scan);
+  return `<article class="qcard" data-qid="${q.question_id}">
+    ${chipsHTML(q)}${pathHTML(q)}${dir}<div class="stem">${stemHTML(q)}</div>
+    <ul class="opts ${optsLayout(q)}">${opts}</ul>
+    ${revealed ? answerHTML(q, chosen) : ''}
+    ${hasScan ? `<details class="raw" ${autoScan ? 'open' : ''}><summary>Original scan</summary>${scansHTML(q)}</details>` : ''}
+  </article>`;
+}
+App.qCard = qCard; App.answerHTML = answerHTML; App.chipsHTML = chipsHTML;
+
+/* ---------- data ---------- */
+async function loadData() {
+  if (window.QB_DATA) return {q: window.QB_DATA.questions, m: window.QB_DATA.meta};
+  try {
+    const [q, m] = await Promise.all([
+      fetch('data/questions.json').then(r => { if (!r.ok) throw new Error('q'); return r.json(); }),
+      fetch('data/meta.json').then(r => { if (!r.ok) throw new Error('m'); return r.json(); })]);
+    return {q, m};
+  } catch (e) {
+    await new Promise((res, rej) => { const s = document.createElement('script'); s.src = 'data/bundle.js'; s.onload = res; s.onerror = rej; document.head.appendChild(s); });
+    return {q: window.QB_DATA.questions, m: window.QB_DATA.meta};
+  }
+}
+function setData(qs, meta) {
+  App.qs = qs; App.byId = {}; qs.forEach(q => { App.byId[q.question_id] = q; });
+  if (meta) App.meta = meta;
+  App.papers = App.meta.papers.map(p => p.code);
+  const subj = {};
+  for (const q of qs) {
+    const s = subj[q.subject_code] || (subj[q.subject_code] = {code: q.subject_code, name: q.subject, qs: [], sections: {}});
+    s.qs.push(q);
+    const sec = s.sections[q.section] || (s.sections[q.section] = {});
+    (sec[q.topic] || (sec[q.topic] = [])).push(q);
+  }
+  App.subjects = Object.values(subj).sort((a, b) => b.qs.length - a.qs.length);
+  App.subjByCode = subj;
+  App.topicCount = new Set(qs.map(q => q.subject_code + '|' + q.topic)).size;
+}
+App.setData = setData;
+
+/* ---------- router ---------- */
+function route() {
+  var _hh = (location.hash || '').toLowerCase();
+  if (_hh === '' || _hh === '#' || _hh === '#home') { if (App.showHome) { App.showHome(); return; } }
+  if (_hh === '#kpsc') { if (App.enterBoard) { App.enterBoard('KPSC'); return; } }
+  if (_hh === '#kea') { if (App.enterBoard) { App.enterBoard('KEA'); return; } }
+  const h = decodeURIComponent(location.hash.slice(1)) || 'dashboard';
+  let v = h, sub = null;
+  if (h.startsWith('subject-')) { v = 'subjects'; sub = h.slice(8); }
+  if (h === 'practice') v = 'quiz';
+  if (!VIEWS.includes(v)) v = 'dashboard';
+  /* a section link opened before any board was picked (or Back from Home): load a board and close the homepage */
+  if (!App.board && App.applyBoard) App.applyBoard(App.savedBoard ? App.savedBoard() : 'KPSC');
+  if (App.hideLanding) App.hideLanding();
+  App.view = v;
+  VIEWS.forEach(id => { $('#v-' + id).hidden = id !== v; });
+  $$('#tabs a').forEach(a => a.classList.toggle('on', a.dataset.v === v));
+  const fn = App.RENDER[v]; if (fn) fn(sub);
+}
+App.go = (h) => { if (location.hash === '#' + h) route(); else location.hash = '#' + h; window.scrollTo(0, 0); };
+
+/* ---------- dashboard ---------- */
+App.RENDER.dashboard = () => {
+  const all = stats(App.qs);
+  const keyed = App.qs.filter(q => q.correct_answer).length;
+  const checked = App.qs.filter(q => q.transcribed || q.opts_checked).length;
+  const papers = App.meta.papers;
+  const prow = papers.map(p => {
+    const list = App.qs.filter(q => q.paper_code === p.code);
+    const st = stats(list);
+    return `<tr><td><b>${esc(App.board)} ${esc(p.code)}</b></td><td class="n">${p.year}</td><td>${esc(p.title)}</td><td class="n">${st.att}/${st.total}</td><td class="n">${st.acc ?? '–'}${st.acc != null ? '%' : ''}</td>
+      <td><div class="row nowrap"><button class="btn sm" type="button" data-pquiz="${esc(p.code)}">Quiz</button><button class="btn sm alt" type="button" data-ptest="${esc(p.code)}">Test</button></div></td></tr>`;
+  }).join('');
+  const top = App.subjects.slice(0, 8).map(subjectCard).join('');
+  const hist = App.st.sessions.filter(s => (s.board || 'KPSC') === boardName()).slice(-5).reverse().map(s => `<tr><td>${esc(new Date(s.t).toLocaleString())}</td><td>${esc(s.kind)}</td><td>${esc(s.title)}</td><td class="n">${s.ok}/${s.n}</td><td class="n">${s.acc ?? '–'}${s.acc != null ? '%' : ''}</td></tr>`).join('');
+  $('#v-dashboard').innerHTML = `<div class="band"><div class="wrap hero">
+    <div class="hero-head"><div><h2>${fmt(App.qs.length)} questions from ${papers.length} ${esc(App.board)} papers</h2>
+      <p class="muted">Sorted into ${App.subjects.length} subjects and ${App.topicCount} topics. Use Quiz to see the answer as soon as you pick an option. Use Test for a timed paper with the score at the end.</p></div>
+      <div class="row"><button class="btn red" type="button" data-act="mixed">Quiz 25 mixed</button><button class="btn alt" type="button" data-act="test">Start a test</button></div></div>
+    <div class="stats">
+      <div class="stat"><b>${papers.length}</b><span>Papers</span></div>
+      <div class="stat"><b>${fmt(App.qs.length)}</b><span>Questions</span></div>
+      <div class="stat"><b>${App.subjects.length}</b><span>Subjects</span></div>
+      <div class="stat"><b>${App.topicCount}</b><span>Topics</span></div>
+      <div class="stat"><b>${fmt(all.att)}</b><span>Attempted</span></div>
+      <div class="stat good"><b>${fmt(all.ok)}</b><span>Correct</span></div>
+      <div class="stat bad"><b>${fmt(all.no)}</b><span>Incorrect</span></div>
+      <div class="stat"><b>${fmt(all.un)}</b><span>Unattempted</span></div>
+      <div class="stat"><b>${all.acc ?? '–'}${all.acc != null ? '%' : ''}</b><span>Your accuracy</span></div>
+    </div>
+    <p class="note">${App.board === 'KEA' ? 'These questions were read by OCR from scanned KEA papers, so some text may have errors, and the papers carry no official answer key. Each paper printed a question in English or in Kannada only. The other language was added by machine translation, so every question now shows in English, ಕನ್ನಡ or both. Use the Language menu at the top.' : fmt(keyed) + ' questions have an answer solved by Claude (AI), not the official KPSC key. ' + fmt(checked) + ' questions with match tables, statements or unclear options were checked against the original scans.'}</p>
+    <div class="panel"><h3 style="margin-bottom:8px">The ${papers.length} papers</h3>
+      <div class="scroll"><table class="stack"><thead><tr><th>Paper</th><th class="n">Year</th><th>Title</th><th class="n">Attempted</th><th class="n">Accuracy</th><th></th></tr></thead><tbody>${prow}</tbody></table></div></div>
+  </div></div>
+  <div class="band"><div class="wrap"><div class="row" style="justify-content:space-between;margin-bottom:12px"><h3>Largest subjects</h3><a href="#subjects" class="small">All ${App.subjects.length} subjects</a></div><div class="cards">${top}</div></div></div>
+  ${hist ? `<div class="band"><div class="wrap"><h3 style="margin-bottom:10px">Recent sessions</h3><div class="scroll"><table class="stack"><thead><tr><th>When</th><th>Type</th><th>Scope</th><th class="n">Correct</th><th class="n">Accuracy</th></tr></thead><tbody>${hist}</tbody></table></div></div></div>` : ''}`;
+};
+function subjectCard(s) {
+  const st = stats(s.qs);
+  const topics = Object.values(s.sections).reduce((n, sec) => n + Object.keys(sec).length, 0);
+  return `<div class="card"><h3><span class="dot" style="background:${famColor(s.code)}"></span>${esc(s.name)}</h3>
+    <div class="meta"><span>Questions</span><b>${st.total}</b><span>Topics</span><b>${topics}</b><span>Attempted</span><b>${st.att}</b><span>Accuracy</span><b>${st.acc ?? '–'}${st.acc != null ? '%' : ''}</b></div>
+    <div class="meter" style="--c:${famColor(s.code)}"><i style="width:${Math.round(st.att * 100 / st.total)}%"></i></div>
+    <div class="row"><button class="btn sm" type="button" data-start="${s.code}">Start quiz</button><button class="btn sm alt" type="button" data-open="${s.code}">Topics</button></div></div>`;
+}
+App.subjectCard = subjectCard;
+
+/* ---------- subjects ---------- */
+App.topicSel = null;
+App.RENDER.subjects = (code) => {
+  const el = $('#v-subjects');
+  if (!code) {
+    el.innerHTML = `<div class="band"><div class="wrap"><h2>Subjects and topics</h2><p class="muted">Pick a subject to see its sections and topics. Each topic shows only its own questions.</p><div class="cards" style="margin-top:18px">${App.subjects.map(subjectCard).join('')}</div></div></div>`;
+    return;
+  }
+  const s = App.subjByCode[code];
+  if (!s) { App.go('subjects'); return; }
+  const tsel = App.topicSel && App.topicSel.code === code ? App.topicSel.topic : null;
+  if (tsel) { renderTopic(el, s, tsel); return; }
+  const st = stats(s.qs);
+  const secs = Object.entries(s.sections).sort((a, b) => count(b[1]) - count(a[1])).map(([sec, topics]) => {
+    const tl = Object.entries(topics).sort((a, b) => b[1].length - a[1].length).map(([t, qs]) => {
+      const ts = stats(qs);
+      return `<button type="button" class="topic" data-topic="${esc(t)}"><span>${esc(t)}<small>${ts.att}/${qs.length} attempted${ts.acc != null ? ' · ' + ts.acc + '% correct' : ''}</small></span><b>${qs.length}</b></button>`;
+    }).join('');
+    return `<div class="section-block"><h3>${esc(sec)} <span class="muted small">· ${count(topics)} questions</span></h3><div class="topics">${tl}</div></div>`;
+  }).join('');
+  el.innerHTML = `<div class="band"><div class="wrap">
+    <div class="crumbs"><button type="button" data-crumb="subjects">Subjects</button> › <span>${esc(s.name)}</span></div>
+    <div class="hero-head"><div><h2><span class="dot" style="background:${famColor(code)};width:18px;height:18px"></span> ${esc(s.name)}</h2>
+    <p class="muted">${s.qs.length} questions · ${st.att} attempted · accuracy ${st.acc ?? '–'}${st.acc != null ? '%' : ''}</p></div>
+    <div class="row"><button class="btn red" type="button" data-start="${code}">Quiz all ${s.qs.length}</button><button class="btn alt" type="button" data-testsubj="${code}">Test on this subject</button></div></div>
+    ${secs}</div></div>`;
+};
+function count(topics) { return Object.values(topics).reduce((n, a) => n + a.length, 0); }
+function renderTopic(el, s, topic) {
+  let qs = [];
+  Object.values(s.sections).forEach(sec => { if (sec[topic]) qs = qs.concat(sec[topic]); });
+  const subs = {};
+  qs.forEach(q => { (subs[q.subtopic] || (subs[q.subtopic] = [])).push(q); });
+  const st = stats(qs);
+  const list = qs.map(q => {
+    const a = App.st.attempts[q.question_id];
+    const badge = a ? (a.correct === true ? '<span class="chip ok">Correct</span>' : a.correct === false ? '<span class="chip bad">Wrong</span>' : '<span class="chip">Attempted</span>') : '';
+    const txt = qText(q), kn = App.st.settings.lang === 'kn' && q.question_kn;
+    return `<div class="res"><div class="qmeta"><span class="chip">${esc(paperLabel(q.paper_code))} · Q${q.original_question_number}</span><span class="chip">${esc(q.subtopic)}</span><span class="chip">${esc(q.difficulty)}</span>${badge}</div><div class="q"${kn ? ' lang="kn"' : ''}>${esc(txt.slice(0, 260))}${txt.length > 260 ? '…' : ''}</div><div class="res-actions"><button class="btn sm alt" type="button" data-pq="${q.question_id}">Open in quiz</button></div></div>`;
+  }).join('');
+  el.innerHTML = `<div class="band"><div class="wrap">
+    <div class="crumbs"><button type="button" data-crumb="subjects">Subjects</button> › <button type="button" data-crumb="subject-${s.code}">${esc(s.name)}</button> › <span>${esc(topic)}</span></div>
+    <div class="hero-head"><div><h2>${esc(topic)}</h2><p class="muted">${esc(s.name)} · ${qs.length} questions · ${Object.keys(subs).length} subtopics · ${st.att} attempted · accuracy ${st.acc ?? '–'}${st.acc != null ? '%' : ''}</p></div>
+    <div class="row"><button class="btn red" type="button" data-ptopic="1">Quiz this topic</button><button class="btn alt" type="button" data-ttopic="1">Test on this topic</button></div></div>
+    <p class="small"><b>Subtopics:</b> ${Object.entries(subs).map(([k, v]) => `${esc(k)} (${v.length})`).join(' · ')}</p>
+    <div class="list" style="margin-top:14px">${list}</div></div></div>`;
+  el.dataset.ids = qs.map(q => q.question_id).join(',');
+  el.dataset.title = `${s.name} › ${topic}`;
+}
+
+/* ---------- practice ---------- */
+function startPractice(ids, title, startAt) {
+  if (!ids.length) { toast('No questions match'); return; }
+  App.session = {title, ids, i: Math.max(0, startAt || 0), chosen: {}, revealed: {}, t: Date.now(), done: false};
+  App.go('quiz');
+}
+App.startPractice = startPractice;
+function quizAnswer(qid, k) {
+  const S = App.session; if (!S || S.revealed[qid]) return;
+  S.chosen[qid] = k; S.revealed[qid] = true;
+  recordAttempt(App.byId[qid], k); persist();
+  App.RENDER.quiz();
+  const a = $('#v-quiz .answer'); if (a && a.getBoundingClientRect().bottom > innerHeight) a.scrollIntoView({block: 'nearest', behavior: 'smooth'});
+}
+function shuffle(a) { a = a.slice(); for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; }
+App.shuffle = shuffle;
+
+App.RENDER.quiz = () => {
+  const el = $('#v-quiz');
+  const S = App.session;
+  if (!S) {
+    const unatt = App.qs.filter(q => !App.st.attempts[q.question_id]);
+    const wrong = App.qs.filter(q => (App.st.attempts[q.question_id] || {}).correct === false);
+    const rev = App.qs.filter(q => App.st.review[q.question_id]);
+    el.innerHTML = `<div class="band"><div class="wrap"><h2>Quiz</h2><p class="muted">One question at a time. Tap an option and the answer shows at once: green is right, red is wrong. For a timed paper with the score at the end, use Test. Your progress stays in this browser.</p>
+      <div class="cards" style="margin-top:18px">
+        <div class="card"><h3>Mixed set</h3><p class="small muted">25 random questions from all papers.</p><button class="btn red" type="button" data-qs="mixed">Start</button></div>
+        <div class="card"><h3>Not yet attempted</h3><p class="small muted">${unatt.length} questions waiting.</p><button class="btn" type="button" data-qs="unatt" ${unatt.length ? '' : 'disabled'}>Start</button></div>
+        <div class="card"><h3>Retry wrong answers</h3><p class="small muted">${wrong.length} questions you got wrong.</p><button class="btn" type="button" data-qs="wrong" ${wrong.length ? '' : 'disabled'}>Start</button></div>
+        <div class="card"><h3>Marked for review</h3><p class="small muted">${rev.length} questions marked.</p><button class="btn" type="button" data-qs="rev" ${rev.length ? '' : 'disabled'}>Start</button></div>
+        <div class="card"><h3>A whole paper</h3><div class="field"><select id="pPaper">${App.meta.papers.map(p => `<option value="${p.code}">${App.board} ${p.code} · ${p.year} · ${esc(p.title)}</option>`).join('')}</select></div><button class="btn" type="button" data-qs="paper">Start</button></div>
+        <div class="card"><h3>By subject or topic</h3><p class="small muted">Open Subjects and pick any topic.</p><button class="btn alt" type="button" data-crumb="subjects">Choose</button></div>
+      </div></div></div>`;
+    return;
+  }
+  if (S.ids.some(id => !App.byId[id])) {
+    /* questions from another board or an old bank: drop them instead of crashing */
+    S.ids = S.ids.filter(id => App.byId[id]);
+    if (!S.ids.length) { App.session = null; App.RENDER.quiz(); return; }
+    S.i = Math.min(S.i, S.ids.length - 1);
+  }
+  if (S.done) { renderPracticeSummary(el, S); return; }
+  const q = App.byId[S.ids[S.i]];
+  const ans = Object.keys(S.revealed).length;
+  const ok = Object.keys(S.revealed).filter(id => S.chosen[id] && App.byId[id].correct_answer === S.chosen[id]).length;
+  const scored = Object.keys(S.revealed).filter(id => S.chosen[id] && App.byId[id].correct_answer).length;
+  const pal = S.ids.map((id, i) => {
+    let c = 'pal';
+    if (i === S.i) c += ' cur';
+    if (S.revealed[id]) { const qq = App.byId[id]; c += !qq.correct_answer || !S.chosen[id] ? ' ans' : (qq.correct_answer === S.chosen[id] ? ' ok' : ' no'); }
+    if (App.st.review[id]) c += ' rev';
+    return `<button type="button" class="${c}" data-go="${i}" aria-label="Question ${i + 1}">${i + 1}</button>`;
+  }).join('');
+  el.innerHTML = `<div class="band"><div class="wrap">
+    <div class="hero-head" style="margin-bottom:14px"><div><h2 style="font-size:24px">${esc(S.title)}</h2><p class="muted small">Question ${S.i + 1} of ${S.ids.length} · keys 1 to 4 answer, arrows move</p></div>
+    <div class="row"><button class="btn sm alt" type="button" data-pa="finish">Finish and score</button><button class="btn sm alt" type="button" data-pa="quit">Leave session</button></div></div>
+    <div class="player"><div>
+      <div class="progress" style="margin-bottom:12px"><i style="width:${Math.round(ans * 100 / S.ids.length)}%"></i></div>
+      ${qCard(q, {mode: 'quiz', chosen: S.chosen[q.question_id], revealed: S.revealed[q.question_id]})}
+      <div class="navrow" style="margin-top:14px">
+        <div class="row"><button class="btn alt" type="button" data-pa="prev" ${S.i ? '' : 'disabled'}>Previous</button>
+        <button class="btn alt" type="button" data-pa="review">${App.st.review[q.question_id] ? 'Unmark review' : 'Mark for review'}</button></div>
+        <div class="row">${S.revealed[q.question_id] ? '' : `<button class="btn alt" type="button" data-pa="show">Show answer</button>`}
+        <button class="btn ${S.revealed[q.question_id] ? 'red' : ''}" type="button" data-pa="next" id="qNext">${S.i === S.ids.length - 1 ? 'Finish' : 'Next'}</button></div>
+      </div></div>
+      <aside class="side"><div class="panel"><h4>Session</h4><p class="small">${ans} answered${App.board === 'KEA' ? ' · practice, no answer key' : ` · ${ok} correct${scored ? ` · ${Math.round(ok * 100 / scored)}% accuracy` : ''}`}</p><div class="palette">${pal}</div>
+      <p class="note">Green correct, red wrong, dark answered without a key, yellow bar marked for review.</p></div></aside>
+    </div></div></div>`;
+};
+function renderPracticeSummary(el, S) {
+  const ids = S.ids.filter(id => S.revealed[id]);
+  const ok = ids.filter(id => S.chosen[id] && App.byId[id].correct_answer === S.chosen[id]);
+  const wrong = ids.filter(id => S.chosen[id] && App.byId[id].correct_answer && App.byId[id].correct_answer !== S.chosen[id]);
+  const scored = ok.length + wrong.length;
+  const scoreRow = scored
+    ? `<div><div class="score-big">${ok.length}/${scored}</div><span class="muted">correct of answered with a key</span></div><div><div class="score-big">${Math.round(ok.length * 100 / scored)}%</div><span class="muted">accuracy</span></div>`
+    : `<div><div class="score-big">${ids.length}</div><span class="muted">answered (no answer key, so not marked)</span></div>`;
+  el.innerHTML = `<div class="band"><div class="wrap"><h2>Quiz complete</h2><p class="muted">${esc(S.title)}</p>
+    <div class="row" style="gap:28px;margin:18px 0">${scoreRow}<div><div class="score-big">${S.ids.length - ids.length}</div><span class="muted">skipped</span></div></div>
+    <div class="row"><button class="btn red" type="button" data-pa="retrywrong" ${wrong.length ? '' : 'disabled'}>Retry the ${wrong.length} wrong</button><button class="btn alt" type="button" data-pa="again">Practise the same set again</button><button class="btn alt" type="button" data-pa="quit">Back to practice menu</button></div>
+    ${wrong.length ? `<h3 style="margin:22px 0 10px">Wrong answers</h3><div class="list">${wrong.map(id => qCard(App.byId[id], {mode: 'browse', chosen: S.chosen[id], revealed: true, scanOpen: false})).join('')}</div>` : ''}
+  </div></div>`;
+}
+function finishPractice() {
+  const S = App.session; if (!S) return;
+  S.done = true;
+  const ids = S.ids.filter(id => S.revealed[id] && S.chosen[id]);
+  const ok = ids.filter(id => App.byId[id].correct_answer === S.chosen[id]).length;
+  const keyed = ids.filter(id => App.byId[id].correct_answer).length;
+  if (ids.length) { App.st.sessions.push({t: Date.now(), board: boardName(), kind: 'Quiz', title: S.title, n: keyed, ok, acc: keyed ? Math.round(ok * 100 / keyed) : null}); persist(); }
+  App.RENDER.quiz();
+}
+
+/* ---------- test ---------- */
+App.RENDER.test = () => {
+  const el = $('#v-test');
+  const T = App.test;
+  if (T && !T.done) { renderTestRun(el, T); return; }
+  if (T && T.done) { renderTestResult(el, T); return; }
+  const subjOpts = App.subjects.map(s => `<option value="${s.code}">${esc(s.name)} (${s.qs.length})</option>`).join('');
+  const pre = App.testPreset || {};
+  el.innerHTML = `<div class="band"><div class="wrap"><h2>Test mode</h2><p class="muted">Timed test with your own marking scheme. Different exams use different marking, so set marks to match the exam you are preparing for.</p>
+    <form id="testForm" class="panel" style="margin-top:18px;display:grid;gap:16px">
+      <div class="grid-form">
+        <label class="field">Scope<select id="tScope"><option value="paper">Full paper</option><option value="subject">Subject</option><option value="topic">Topic</option><option value="all">All papers mixed</option>${pre.ids ? '<option value="preset" selected>Current selection</option>' : ''}</select></label>
+        <label class="field" id="tPaperF">Paper<select id="tPaper">${App.meta.papers.map(p => `<option value="${p.code}">${App.board} ${p.code} · ${p.year} · ${esc(p.title)}</option>`).join('')}</select></label>
+        <label class="field" id="tSubjF" hidden>Subject<select id="tSubj">${subjOpts}</select></label>
+        <label class="field" id="tTopicF" hidden>Topic<select id="tTopic"></select></label>
+        <label class="field">Number of questions<input id="tCount" type="number" min="1" max="${App.qs.length}" value="100" inputmode="numeric"></label>
+        <label class="field">Time (minutes)<input id="tMin" type="number" min="1" max="600" value="90" inputmode="numeric"></label>
+        <label class="field">Marks per correct<input id="tPlus" type="number" step="0.25" value="1" inputmode="decimal"></label>
+        <label class="field">Negative marks per wrong<select id="tNeg"><option value="0">None</option><option value="0.25" selected>¼ of a mark (0.25)</option><option value="0.33">⅓ of a mark (0.33)</option><option value="0.5">½ mark (0.5)</option><option value="1">1 mark</option></select></label>
+      </div>
+      <div class="row"><label class="check"><input type="checkbox" id="tShuffle"> Shuffle question order</label><label class="check"><input type="checkbox" id="tKeyed" checked> Only questions with a solved answer</label></div>
+      <p class="note" id="tInfo"></p>
+      <div class="row"><button class="btn red" type="submit">Start test</button></div>
+    </form></div></div>`;
+  const sync = () => {
+    const sc = $('#tScope').value;
+    $('#tPaperF').hidden = sc !== 'paper'; $('#tSubjF').hidden = !(sc === 'subject' || sc === 'topic'); $('#tTopicF').hidden = sc !== 'topic';
+    if (sc === 'topic') {
+      const s = App.subjByCode[$('#tSubj').value]; const cur = $('#tTopic').value;
+      const ts = []; Object.values(s.sections).forEach(sec => Object.entries(sec).forEach(([t, qs]) => ts.push([t, qs.length])));
+      $('#tTopic').innerHTML = ts.sort((a, b) => b[1] - a[1]).map(([t, n]) => `<option value="${esc(t)}" ${t === cur ? 'selected' : ''}>${esc(t)} (${n})</option>`).join('');
+    }
+    const pool = testPool();
+    $('#tInfo').textContent = `${pool.length} questions available in this scope${$('#tKeyed').checked ? ' (with solved answers)' : ''}.`;
+  };
+  ['tScope', 'tSubj', 'tTopic', 'tPaper', 'tKeyed'].forEach(id => $('#' + id).addEventListener('change', sync));
+  if (pre.paper) { $('#tScope').value = 'paper'; $('#tPaper').value = pre.paper; }
+  if (pre.subject) { $('#tScope').value = pre.topic ? 'topic' : 'subject'; $('#tSubj').value = pre.subject; sync(); if (pre.topic) $('#tTopic').value = pre.topic; }
+  sync();
+  if (!pre.paper && !pre.subject && !pre.ids) { $('#tScope').value = 'all'; $('#tShuffle').checked = true; }
+  if (App.board === 'KEA') { var _k = $('#tKeyed'); if (_k) { _k.checked = false; var _l = _k.closest('label'); if (_l) _l.style.display = 'none'; } }
+  sync();
+  $('#testForm').addEventListener('submit', e => { e.preventDefault(); beginTest(); });
+};
+function testPool() {
+  const sc = $('#tScope').value; let pool;
+  if (sc === 'paper') pool = App.qs.filter(q => q.paper_code === $('#tPaper').value);
+  else if (sc === 'subject') pool = App.subjByCode[$('#tSubj').value].qs;
+  else if (sc === 'topic') pool = App.subjByCode[$('#tSubj').value].qs.filter(q => q.topic === $('#tTopic').value);
+  else if (sc === 'preset' && App.testPreset && App.testPreset.ids) pool = App.testPreset.ids.map(id => App.byId[id]);
+  else pool = App.qs;
+  if ($('#tKeyed').checked) pool = pool.filter(q => q.correct_answer);
+  return pool;
+}
+function beginTest() {
+  let pool = testPool();
+  if (!pool.length) { toast('No questions in this scope'); return; }
+  const n = Math.max(1, Math.min(pool.length, parseInt($('#tCount').value, 10) || pool.length));
+  if ($('#tShuffle').checked || $('#tScope').value === 'all') pool = shuffle(pool);
+  const ids = pool.slice(0, n).map(q => q.question_id);
+  const min = Math.max(1, parseFloat($('#tMin').value) || 60);
+  const sc = $('#tScope').value;
+  const title = sc === 'paper' ? paperTitle($('#tPaper').value) : sc === 'subject' ? App.subjByCode[$('#tSubj').value].name : sc === 'topic' ? $('#tTopic').value : sc === 'preset' ? (App.testPreset.title || 'Selection') : 'All papers mixed';
+  const plus = parseFloat($('#tPlus').value);
+  App.test = {title, ids, i: 0, chosen: {}, review: {}, start: Date.now(), end: Date.now() + min * 60000, min, plus: plus > 0 ? plus : 1, neg: Math.abs(parseFloat($('#tNeg').value) || 0), done: false};
+  App.testPreset = null;
+  renderTestRun($('#v-test'), App.test);
+  window.scrollTo(0, 0);
+}
+let tick;
+App.stopTimer = () => clearInterval(tick);
+function renderTestRun(el, T) {
+  const q = App.byId[T.ids[T.i]];
+  const answered = Object.keys(T.chosen).length;
+  const pal = T.ids.map((id, i) => `<button type="button" class="pal${i === T.i ? ' cur' : ''}${T.chosen[id] ? ' ans' : ''}${T.review[id] ? ' rev' : ''}" data-tgo="${i}" aria-label="Question ${i + 1}">${i + 1}</button>`).join('');
+  el.innerHTML = `<div class="band"><div class="wrap">
+    <div class="hero-head" style="margin-bottom:14px"><div><h2 style="font-size:24px">Test: ${esc(T.title)}</h2><p class="muted small">Question ${T.i + 1} of ${T.ids.length} · +${T.plus} correct, −${T.neg} wrong</p></div>
+    <div class="row"><div class="timer" id="timer">--:--</div><button class="btn red" type="button" data-ta="submit">Submit test</button></div></div>
+    <div class="player"><div>
+      <div class="progress" style="margin-bottom:12px"><i style="width:${Math.round(answered * 100 / T.ids.length)}%"></i></div>
+      ${qCard(q, {mode: 'test', chosen: T.chosen[q.question_id], revealed: false, scanOpen: false})}
+      <div class="navrow" style="margin-top:14px"><div class="row"><button class="btn alt" type="button" data-ta="prev" ${T.i ? '' : 'disabled'}>Previous</button><button class="btn alt" type="button" data-ta="review">${T.review[q.question_id] ? 'Unmark review' : 'Mark for review'}</button><button class="btn alt" type="button" data-ta="clear" ${T.chosen[q.question_id] ? '' : 'disabled'}>Clear answer</button></div>
+      <button class="btn" type="button" data-ta="next" ${T.i === T.ids.length - 1 ? 'disabled' : ''}>Save and next</button></div></div>
+      <aside class="side"><div class="panel"><h4>Question palette</h4><p class="small">${answered} answered · ${Object.keys(T.review).length} marked · ${T.ids.length - answered} left</p><div class="palette">${pal}</div><p class="note">Dark answered, yellow bar marked for review.</p></div></aside>
+    </div></div></div>`;
+  clearInterval(tick);
+  const upd = () => {
+    const left = Math.max(0, T.end - Date.now());
+    const m = Math.floor(left / 60000), s = Math.floor(left % 60000 / 1000);
+    const t = $('#timer'); if (!t) { clearInterval(tick); return; }
+    t.textContent = `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+    t.classList.toggle('low', left < 5 * 60000);
+    if (left <= 0) { clearInterval(tick); finishTest(true); }
+  };
+  upd(); tick = setInterval(upd, 1000);
+}
+function finishTest(auto) {
+  const T = App.test; if (!T || T.done) return;
+  clearInterval(tick);
+  T.done = true; T.used = Math.min(Date.now(), T.end) - T.start;
+  let ok = 0, no = 0, un = 0;
+  const bySubj = {};
+  T.ids.forEach(id => {
+    const q = App.byId[id], c = T.chosen[id];
+    const b = bySubj[q.subject_code] || (bySubj[q.subject_code] = {name: q.subject, n: 0, ok: 0, no: 0});
+    b.n++;
+    if (!c) { un++; return; }
+    recordAttempt(q, c);
+    if (!q.correct_answer) return;
+    if (c === q.correct_answer) { ok++; b.ok++; } else { no++; b.no++; }
+  });
+  T.res = {ok, no, un, score: ok * T.plus - no * T.neg, max: T.ids.filter(id => App.byId[id].correct_answer).length * T.plus, bySubj};
+  App.st.sessions.push({t: Date.now(), board: boardName(), kind: 'Test', title: T.title, n: ok + no, ok, acc: (ok + no) ? Math.round(ok * 100 / (ok + no)) : null, score: T.res.score, max: T.res.max});
+  persist();
+  if (auto) toast('Time is up. Test submitted.');
+  renderTestResult($('#v-test'), T);
+}
+function renderTestResult(el, T) {
+  const r = T.res;
+  const rows = Object.values(r.bySubj).sort((a, b) => b.n - a.n).map(b => `<tr><td>${esc(b.name)}</td><td class="n">${b.n}</td><td class="n">${b.ok}</td><td class="n">${b.no}</td><td class="n">${(b.ok + b.no) ? Math.round(b.ok * 100 / (b.ok + b.no)) + '%' : '–'}</td></tr>`).join('');
+  const wrong = T.ids.filter(id => T.chosen[id] && App.byId[id].correct_answer && T.chosen[id] !== App.byId[id].correct_answer);
+  const mins = Math.round(T.used / 60000);
+  el.innerHTML = `<div class="band"><div class="wrap"><h2>Test result: ${esc(T.title)}</h2>
+    <div class="row" style="gap:28px;margin:18px 0">
+      <div><div class="score-big">${+r.score.toFixed(2)}</div><span class="muted">score out of ${r.max}</span></div>
+      <div><div class="score-big">${(r.ok + r.no) ? Math.round(r.ok * 100 / (r.ok + r.no)) : 0}%</div><span class="muted">accuracy</span></div>
+      <div><div class="score-big">${r.ok}<span class="muted" style="font-size:.5em"> / ${r.no} / ${r.un}</span></div><span class="muted">correct / wrong / unattempted</span></div>
+      <div><div class="score-big">${mins}</div><span class="muted">minutes used of ${T.min}</span></div></div>
+    ${App.board === 'KEA' ? '<p class="note">These KEA papers carry no official answer key, so this ran as practice. Your answers are saved but not scored.</p>' : r.max ? '<p class="note">Scored against answers solved by Claude (AI), not the official KPSC key.</p>' : '<p class="note">None of these questions has a solved answer, so this test was not scored.</p>'}
+    <h3 style="margin:18px 0 8px">Performance by subject</h3>
+    <div class="scroll"><table class="stack"><thead><tr><th>Subject</th><th class="n">Questions</th><th class="n">Correct</th><th class="n">Wrong</th><th class="n">Accuracy</th></tr></thead><tbody>${rows}</tbody></table></div>
+    <div class="row" style="margin-top:18px"><button class="btn red" type="button" data-ta="retrywrong" ${wrong.length ? '' : 'disabled'}>Quiz the ${wrong.length} wrong answers</button><button class="btn alt" type="button" data-ta="new">New test</button></div>
+    ${wrong.length ? `<h3 style="margin:22px 0 10px">Review wrong answers</h3><div class="list">${wrong.map(id => qCard(App.byId[id], {mode: 'browse', chosen: T.chosen[id], revealed: true, scanOpen: false})).join('')}</div>` : ''}
+  </div></div>`;
+}
+
+/* ---------- search ---------- */
+App.sf = {text: '', subject: '', topic: '', sub: '', year: '', paper: '', diff: '', type: '', qno: '', status: '', page: 0};
+App.RENDER.search = () => {
+  const el = $('#v-search');
+  const f = App.sf;
+  const types = [...new Set(App.qs.map(q => q.question_type))].sort();
+  const years = [...new Set(App.qs.map(q => q.exam_year))].sort();
+  const maxQ = Math.max(100, ...App.qs.map(q => q.original_question_number || 0));
+  if (f.subject && !App.subjByCode[f.subject]) f.subject = '';
+  el.innerHTML = `<div class="band"><div class="wrap"><h2>Search the question bank</h2>
+    <form id="sForm" class="panel" style="margin-top:16px;display:grid;gap:14px">
+      <label class="field">Words, phrase or question ID (English or ಕನ್ನಡ)<input id="sText" type="search" value="${esc(f.text)}" placeholder="e.g. Tipu Sultan, repo rate, ${boardName() === 'KEA' ? 'KEA_0421' : 'KPSC_0421'}"></label>
+      <div class="grid-form">
+        <label class="field">Subject<select id="sSubj"><option value="">All subjects</option>${App.subjects.map(s => `<option value="${s.code}" ${f.subject === s.code ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select></label>
+        <label class="field">Topic<select id="sTopic"><option value="">All topics</option></select></label>
+        <label class="field">Subtopic contains<input id="sSub" value="${esc(f.sub)}"></label>
+        <label class="field">Year<select id="sYear"><option value="">All years</option>${years.map(y => `<option ${String(f.year) === String(y) ? 'selected' : ''}>${y}</option>`).join('')}</select></label>
+        <label class="field">Paper<select id="sPaper"><option value="">All papers</option>${App.meta.papers.map(p => `<option value="${p.code}" ${f.paper === p.code ? 'selected' : ''}>${App.board} ${p.code} · ${p.year} · ${esc(p.title)}</option>`).join('')}</select></label>
+        <label class="field">Difficulty<select id="sDiff"><option value="">Any</option>${['Easy', 'Moderate', 'Difficult'].map(d => `<option ${f.diff === d ? 'selected' : ''}>${d}</option>`).join('')}</select></label>
+        <label class="field">Question type<select id="sType"><option value="">Any</option>${types.map(t => `<option ${f.type === t ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select></label>
+        <label class="field">Question number<input id="sQno" type="number" min="0" max="${maxQ}" value="${esc(f.qno)}" inputmode="numeric"></label>
+        <label class="field">Status<select id="sStatus">${[['', 'Any'], ['un', 'Not attempted'], ['att', 'Attempted'], ['wrong', 'Answered wrongly'], ['rev', 'Marked for review'], ['ocr', 'OCR check needed'], ['dup', 'Repeated question'], ['nokey', 'No answer key']].map(([v, l]) => `<option value="${v}" ${f.status === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+      </div>
+      <div class="row"><button class="btn red" type="submit">Search</button><button class="btn alt" type="button" id="sReset">Clear filters</button></div>
+    </form>
+    <div id="sOut" style="margin-top:18px"></div></div></div>`;
+  const fillTopics = () => {
+    const code = $('#sSubj').value;
+    const ts = new Set((code ? App.subjByCode[code].qs : App.qs).map(q => q.topic));
+    $('#sTopic').innerHTML = '<option value="">All topics</option>' + [...ts].sort().map(t => `<option ${f.topic === t ? 'selected' : ''}>${esc(t)}</option>`).join('');
+  };
+  fillTopics();
+  $('#sSubj').addEventListener('change', () => { f.topic = ''; fillTopics(); });
+  $('#sForm').addEventListener('submit', e => { e.preventDefault(); readSearch(); f.page = 0; runSearch(); });
+  $('#sReset').addEventListener('click', () => { Object.assign(f, {text: '', subject: '', topic: '', sub: '', year: '', paper: '', diff: '', type: '', qno: '', status: '', page: 0}); App.RENDER.search(); });
+  runSearch();
+};
+function readSearch() {
+  const f = App.sf;
+  f.text = $('#sText').value.trim(); f.subject = $('#sSubj').value; f.topic = $('#sTopic').value; f.sub = $('#sSub').value.trim();
+  f.year = $('#sYear').value; f.paper = $('#sPaper').value; f.diff = $('#sDiff').value; f.type = $('#sType').value; f.qno = $('#sQno').value; f.status = $('#sStatus').value;
+}
+function searchList() {
+  const f = App.sf;
+  const words = f.text.toLowerCase().split(/\s+/).filter(Boolean);
+  return App.qs.filter(q => {
+    if (f.subject && q.subject_code !== f.subject) return false;
+    if (f.topic && q.topic !== f.topic) return false;
+    if (f.sub && !q.subtopic.toLowerCase().includes(f.sub.toLowerCase())) return false;
+    if (f.year && String(q.exam_year) !== String(f.year)) return false;
+    if (f.paper && q.paper_code !== f.paper) return false;
+    if (f.diff && q.difficulty !== f.diff) return false;
+    if (f.type && q.question_type !== f.type) return false;
+    if (f.qno !== '' && q.original_question_number !== +f.qno) return false;
+    const a = App.st.attempts[q.question_id];
+    if (f.status === 'un' && a) return false;
+    if (f.status === 'att' && !a) return false;
+    if (f.status === 'wrong' && !(a && a.correct === false)) return false;
+    if (f.status === 'rev' && !App.st.review[q.question_id]) return false;
+    if (f.status === 'ocr' && !(String(q.verification_status || '').startsWith('OCR') || q.ocr_garbled)) return false;
+    if (f.status === 'dup' && !q.duplicate_status) return false;
+    if (f.status === 'nokey' && q.correct_answer) return false;
+    if (words.length) {
+      const hay = [q.question_id, q.question, ...Object.values(q.options || {}), q.question_kn, ...Object.values(q.options_kn || {}), q.topic, q.subtopic, q.directions ? q.directions.text : '', q.directions ? q.directions.kn : ''].filter(Boolean).join(' ').toLowerCase();
+      if (!words.every(w => hay.includes(w))) return false;
+    }
+    return true;
+  });
+}
+function runSearch() {
+  const list = searchList();
+  App.searchIds = list.map(q => q.question_id);
+  const f = App.sf, per = 20, pages = Math.max(1, Math.ceil(list.length / per));
+  f.page = Math.min(f.page, pages - 1);
+  const slice = list.slice(f.page * per, f.page * per + per);
+  $('#sOut').innerHTML = `<div class="row" style="justify-content:space-between;margin-bottom:12px"><p style="margin:0"><b>${fmt(list.length)}</b> questions match</p>
+    <div class="row"><button class="btn sm red" type="button" data-sa="practice" ${list.length ? '' : 'disabled'}>Quiz these</button><button class="btn sm alt" type="button" data-sa="test" ${list.length ? '' : 'disabled'}>Test on these</button></div></div>
+    <div class="list">${slice.map(q => { const kn = App.st.settings.lang === 'kn' && q.question_kn; return `<div class="res" data-qid="${q.question_id}">${chipsHTML(q)}${pathHTML(q)}<div class="q"${kn ? ' lang="kn"' : ''}>${esc(qText(q))}</div>
+      <div class="small muted"${kn ? ' lang="kn"' : ''}>${['1', '2', '3', '4'].map(k => `(${k}) ${esc(optFor(q, k) || '…')}`).join(' · ')}</div>
+      <div class="res-actions"><button class="btn sm alt" type="button" data-sq="${q.question_id}">Open in quiz</button><button class="btn sm alt" type="button" data-sans="${q.question_id}">${q.scan ? 'Show answer and scan' : 'Show answer'}</button></div><div class="sx"></div></div>`; }).join('') || '<div class="empty">Nothing matches. Loosen a filter.</div>'}</div>
+    ${pages > 1 ? `<div class="pager"><button class="btn sm alt" type="button" data-pg="${f.page - 1}" ${f.page ? '' : 'disabled'}>Previous</button><span class="small">Page ${f.page + 1} of ${pages}</span><button class="btn sm alt" type="button" data-pg="${f.page + 1}" ${f.page < pages - 1 ? '' : 'disabled'}>Next</button></div>` : ''}`;
+}
+
+/* ---------- global events ---------- */
+document.addEventListener('click', e => {
+  const t = e.target.closest('button,a'); if (!t) return;
+  const d = t.dataset;
+  if (d.pquiz) { const ids = App.qs.filter(x => x.paper_code === d.pquiz).sort((a, b) => a.original_question_number - b.original_question_number).map(x => x.question_id); startPractice(ids, paperTitle(d.pquiz)); return; }
+  if (d.ptest) { App.testPreset = {paper: d.ptest}; App.test = null; App.go('test'); return; }
+  if (d.q && App.byId[d.q]) { const q = App.byId[d.q]; const ids = App.qs.filter(x => x.paper_code === q.paper_code).sort((a, b) => a.original_question_number - b.original_question_number).map(x => x.question_id); startPractice(ids, paperTitle(q.paper_code), ids.indexOf(d.q)); return; }
+  if (d.act === 'mixed') { startPractice(shuffle(App.qs).slice(0, 25).map(q => q.question_id), '25 mixed questions'); return; }
+  if (d.act === 'test') { App.test = null; App.go('test'); return; }
+  if (d.start) { const s = App.subjByCode[d.start]; startPractice(s.qs.map(q => q.question_id), s.name); return; }
+  if (d.open) { App.topicSel = null; App.go('subject-' + d.open); return; }
+  if (d.crumb) { App.topicSel = null; App.go(d.crumb); return; }
+  if (d.topic) { const code = decodeURIComponent(location.hash.slice(9)); App.topicSel = {code, topic: d.topic}; App.RENDER.subjects(code); window.scrollTo(0, 0); return; }
+  if (d.pq) { const el = $('#v-subjects'); const ids = el.dataset.ids.split(','); startPractice(ids, el.dataset.title, ids.indexOf(d.pq)); return; }
+  if (d.ptopic) { const el = $('#v-subjects'); startPractice(el.dataset.ids.split(','), el.dataset.title); return; }
+  if (d.ttopic) { const el = $('#v-subjects'); App.testPreset = {ids: el.dataset.ids.split(','), title: el.dataset.title}; App.test = null; App.go('test'); return; }
+  if (d.testsubj) { App.testPreset = {subject: d.testsubj}; App.test = null; App.go('test'); return; }
+  if (d.qs) {
+    let list = [];
+    if (d.qs === 'mixed') list = shuffle(App.qs).slice(0, 25);
+    if (d.qs === 'unatt') list = App.qs.filter(q => !App.st.attempts[q.question_id]);
+    if (d.qs === 'wrong') list = App.qs.filter(q => (App.st.attempts[q.question_id] || {}).correct === false);
+    if (d.qs === 'rev') list = App.qs.filter(q => App.st.review[q.question_id]);
+    if (d.qs === 'paper') { const c = $('#pPaper').value; list = App.qs.filter(q => q.paper_code === c).sort((a, b) => a.original_question_number - b.original_question_number); }
+    const titles = {mixed: '25 mixed questions', unatt: 'Not yet attempted', wrong: 'Retry wrong answers', rev: 'Marked for review', paper: $('#pPaper') ? paperTitle($('#pPaper').value) : 'Paper'};
+    startPractice(list.map(q => q.question_id), titles[d.qs]); return;
+  }
+  // option click
+  if (d.opt) {
+    const card = t.closest('.qcard'); const qid = card && card.dataset.qid; if (!qid) return;
+    if (App.view === 'quiz' && App.session && !App.session.revealed[qid]) { quizAnswer(qid, +d.opt); return; }
+    if (App.view === 'test' && App.test && !App.test.done) { App.test.chosen[qid] = +d.opt; renderTestRun($('#v-test'), App.test); return; }
+    return;
+  }
+  if (d.go !== undefined && App.session) { App.session.i = +d.go; App.RENDER.quiz(); return; }
+  if (d.pa) {
+    const S = App.session;
+    if (d.pa === 'quit') { App.session = null; App.RENDER.quiz(); return; }
+    if (!S) return;
+    const qid = S.ids[S.i];
+    if (d.pa === 'prev') S.i = Math.max(0, S.i - 1);
+    if (d.pa === 'next') { if (S.i === S.ids.length - 1) { finishPractice(); return; } S.i++; }
+    if (d.pa === 'submit' && S.chosen[qid]) { S.revealed[qid] = true; recordAttempt(App.byId[qid], S.chosen[qid]); persist(); }
+    if (d.pa === 'show') { S.revealed[qid] = true; }
+    if (d.pa === 'review') { if (App.st.review[qid]) delete App.st.review[qid]; else App.st.review[qid] = Date.now(); persist(); }
+    if (d.pa === 'finish') { finishPractice(); return; }
+    if (d.pa === 'again') { startPractice(S.ids, S.title); return; }
+    if (d.pa === 'retrywrong') { startPractice(S.ids.filter(id => S.chosen[id] && App.byId[id].correct_answer && App.byId[id].correct_answer !== S.chosen[id]), 'Retry: ' + S.title); return; }
+    App.RENDER.quiz(); return;
+  }
+  if (d.tgo !== undefined && App.test) { App.test.i = +d.tgo; renderTestRun($('#v-test'), App.test); return; }
+  if (d.ta) {
+    const T = App.test;
+    if (d.ta === 'new') { App.test = null; App.RENDER.test(); return; }
+    if (d.ta === 'retrywrong' && T) { startPractice(T.ids.filter(id => T.chosen[id] && App.byId[id].correct_answer && T.chosen[id] !== App.byId[id].correct_answer), 'Wrong answers: ' + T.title); return; }
+    if (!T || T.done) return;
+    const qid = T.ids[T.i];
+    if (d.ta === 'prev') T.i = Math.max(0, T.i - 1);
+    if (d.ta === 'next') T.i = Math.min(T.ids.length - 1, T.i + 1);
+    if (d.ta === 'review') { if (T.review[qid]) delete T.review[qid]; else T.review[qid] = 1; }
+    if (d.ta === 'clear') delete T.chosen[qid];
+    if (d.ta === 'submit') {
+      const left = T.ids.length - Object.keys(T.chosen).length;
+      modal('Submit the test?', `<p>${left ? `${left} questions are unanswered.` : 'All questions answered.'} ${Object.keys(T.review).length} are marked for review.</p>`, [{label: 'Keep going'}, {label: 'Submit', cls: 'red', fn: () => finishTest(false)}]);
+      return;
+    }
+    renderTestRun($('#v-test'), T); return;
+  }
+  if (d.sa) { const ids = App.searchIds || []; if (d.sa === 'practice') startPractice(ids, 'Search results'); else { App.testPreset = {ids, title: 'Search results'}; App.test = null; App.go('test'); } return; }
+  if (d.sq) { const ids = App.searchIds || []; startPractice(ids, 'Search results', ids.indexOf(d.sq)); return; }
+  if (d.sans) { const box = t.closest('.res').querySelector('.sx'); const q = App.byId[d.sans]; const what = q.scan ? 'answer and scan' : 'answer'; if (box.innerHTML) { box.innerHTML = ''; t.textContent = 'Show ' + what; } else { box.innerHTML = answerHTML(q, null) + (q.scan ? scansHTML(q) : ''); t.textContent = 'Hide ' + what; } return; }
+  if (d.pg !== undefined) { App.sf.page = +d.pg; runSearch(); window.scrollTo(0, $('#sOut').offsetTop - 80); return; }
+});
+document.addEventListener('keydown', e => {
+  if (e.target.matches('input,textarea,select') || !$('#modal').hidden) return;
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const land = $('#boardLanding'); if (land && !land.hidden) return;
+  if (App.view === 'quiz' && App.session && !App.session.done) {
+    const S = App.session, qid = S.ids[S.i];
+    if (/^[1-4]$/.test(e.key) && !S.revealed[qid]) { quizAnswer(qid, +e.key); }
+    else if (e.key === 'Enter' && S.revealed[qid]) { $('#qNext') && $('#qNext').click(); }
+    else if (e.key === 'ArrowRight' && S.i < S.ids.length - 1) { S.i++; App.RENDER.quiz(); }
+    else if (e.key === 'ArrowLeft' && S.i > 0) { S.i--; App.RENDER.quiz(); }
+  } else if (App.view === 'test' && App.test && !App.test.done) {
+    const T = App.test, qid = T.ids[T.i];
+    if (/^[1-4]$/.test(e.key)) { T.chosen[qid] = +e.key; renderTestRun($('#v-test'), T); }
+    else if (e.key === 'ArrowRight' && T.i < T.ids.length - 1) { T.i++; renderTestRun($('#v-test'), T); }
+    else if (e.key === 'ArrowLeft' && T.i > 0) { T.i--; renderTestRun($('#v-test'), T); }
+  }
+});
+
+/* ---------- settings ---------- */
+/* two themes: navy (dark, the default look) and light */
+function applyTheme() {
+  const th = App.st.settings.theme === 'light' ? 'light' : 'dark';
+  document.documentElement.dataset.theme = th;
+  $('#themeBtn').textContent = 'Theme: ' + (th === 'light' ? 'Light' : 'Dark');
+  $('#themeBtn').setAttribute('aria-label', 'Colour theme is ' + th + '. Switch to ' + (th === 'light' ? 'dark' : 'light'));
+}
+App.applyTheme = applyTheme;
+$('#themeBtn').addEventListener('click', () => {
+  App.st.settings.theme = App.st.settings.theme === 'light' ? 'dark' : 'light'; persist(); applyTheme();
+});
+if (window.QB_OFFLINE) $('#dlHtmlBtn').hidden = true;
+else $('#dlHtmlBtn').addEventListener('click', openHTMLDownload);
+$('#langSel').value = App.st.settings.lang;
+$('#langSel').addEventListener('change', e => {
+  App.st.settings.lang = e.target.value; persist();
+  /* redraw the page in place; going through the router would jump back to the dashboard on #kpsc / #kea */
+  const h = (location.hash || '').toLowerCase();
+  if (h === '#kpsc' || h === '#kea') { const fn = App.RENDER[App.view]; if (fn) fn(); }
+  else route();
+});
+applyTheme();
+
+/* phone layout stacks tables into cards; each cell needs its column name in data-l */
+function labelStacks() {
+  $$('table.stack').forEach(t => {
+    const heads = $$('thead th', t).map(th => th.textContent.trim());
+    $$('tbody tr', t).forEach(tr => [...tr.children].forEach((td, i) => { if (!td.hasAttribute('data-l') && heads[i]) td.setAttribute('data-l', heads[i]); }));
+  });
+}
+let stackQueued = false;
+new MutationObserver(() => { if (stackQueued) return; stackQueued = true; requestAnimationFrame(() => { stackQueued = false; labelStacks(); }); }).observe($('#app'), {childList: true, subtree: true});
+
+/* ---------- start ---------- */
+/* start only when every script on the page has run; a 0 ms timer could fire before the homepage script on a large file */
+const pageReady = new Promise(res => { if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', res, {once: true}); else res(); });
+Promise.all([loadData(), pageReady]).then(([{q, m}]) => {
+  window.addEventListener('hashchange', route);
+  if (App.startBoards) { App.startBoards(); }
+  else { setData(q, m); $('#loading').hidden = true; route(); }
+}).catch(err => {
+  $('#loading').innerHTML = `<p>Could not load the question data. If you opened index.html straight from a folder, serve the folder with a small web server (for example <code>python -m http.server</code>) and open it again.</p><p class="small muted">${esc(err && err.message)}</p>`;
+});
+}
+
+</script>
+
+<script>
+/* KPSC Master Question Bank: analytics, reports and data tools */
+{
+const App = window.QB;
+const {$, esc, fmt, famColor} = App;
+
+function bars(rows, opt) {
+  opt = opt || {};
+  const max = Math.max(1, ...rows.map(r => r.v));
+  return `<div class="bars">${rows.map(r => `<div class="bar"><span class="lbl">${esc(r.l)}</span><span class="track"><i style="width:${(r.v * 100 / max).toFixed(1)}%;--c:${r.c || 'var(--ink)'}"></i></span><span class="v">${opt.pct ? r.v + '%' : fmt(r.v)}</span></div>`).join('')}</div>`;
+}
+const YEAR_W = {2023: 1, 2024: 1.25, 2026: 1.5};
+
+App.RENDER.analytics = () => {
+  const qs = App.qs;
+  const subj = App.subjects.map(s => ({l: s.name, v: s.qs.length, c: famColor(s.code)}));
+  const topicMap = {};
+  qs.forEach(q => {
+    const k = q.subject_code + '|' + q.topic;
+    const t = topicMap[k] || (topicMap[k] = {topic: q.topic, subject: q.subject, code: q.subject_code, n: 0, w: 0, papers: new Set()});
+    t.n++; t.w += YEAR_W[q.exam_year] || 1; t.papers.add(q.paper_code);
+  });
+  const topics = Object.values(topicMap).sort((a, b) => b.n - a.n);
+  const totalW = topics.reduce((s, t) => s + t.w, 0);
+  const cnt = key => { const m = {}; qs.forEach(q => { m[q[key]] = (m[q[key]] || 0) + 1; }); return Object.entries(m).sort((a, b) => b[1] - a[1]).map(([l, v]) => ({l, v})); };
+  const KEA = App.board === 'KEA';
+  const nPapers = App.meta.papers.length;
+  const byPaper = App.meta.papers.map(p => ({l: KEA ? p.title : `KPSC ${p.code} (${p.year})`, v: qs.filter(q => q.paper_code === p.code && (KEA ? q.ocr_garbled : String(q.verification_status || '').startsWith('OCR'))).length}));
+  // student
+  const accRows = App.subjects.map(s => ({s, st: App.stats(s.qs)})).filter(x => x.st.ok + x.st.no > 0).map(x => ({l: x.s.name, v: x.st.acc, c: famColor(x.s.code)}));
+  const weak = Object.values(topicMap).map(t => {
+    const list = qs.filter(q => q.subject_code === t.code && q.topic === t.topic);
+    return {t, st: App.stats(list), ids: list.map(q => q.question_id)};
+  }).filter(x => (x.st.ok + x.st.no) >= 3 && x.st.acc < 60).sort((a, b) => a.st.acc - b.st.acc).slice(0, 15);
+  const hist = App.st.sessions.filter(s => (s.board || 'KPSC') === App.boardName()).reverse().slice(0, 30);
+  const dups = (App.meta.reports && App.meta.reports.duplicates) || [];
+  /* years and paper counts come from the papers of the current board */
+  const years = [...new Set(App.meta.papers.map(p => p.year))].sort();
+  const papersIn = y => App.meta.papers.filter(p => p.year === y).length;
+  const subjByYear = {};
+  qs.forEach(q => { const r = subjByYear[q.subject] || (subjByYear[q.subject] = {code: q.subject_code, n: 0}); r[q.exam_year] = (r[q.exam_year] || 0) + 1; r.n++; });
+  $('#v-analytics').innerHTML = `<div class="band"><div class="wrap"><h2>Analytics</h2>
+    <p class="muted">Counts come straight from the ${fmt(qs.length)} extracted ${esc(App.board)} questions. The “estimated importance” column is a separate estimate, not data: it weights each question by how recent its paper is (${years.map(y => `${y} ×${YEAR_W[y] || 1}`).join(', ')}).</p>
+    <div class="two" style="margin-top:20px">
+      <div class="panel"><h3>Questions by subject</h3><p class="note">Actual count across ${nPapers} papers.</p>${bars(subj)}</div>
+      <div class="panel"><h3>Most frequently tested topics</h3><p class="note">Top 20 topics by actual count, with papers they appear in and the estimate.</p>
+        <div class="scroll"><table class="stack"><thead><tr><th>Topic</th><th class="n">Questions</th><th class="n">Papers</th><th class="n">Est. importance</th></tr></thead><tbody>
+        ${topics.slice(0, 20).map(t => `<tr><td data-l="Topic"><span class="dot" style="background:${famColor(t.code)}"></span> ${esc(t.topic)} <span class="muted small">· ${esc(t.subject)}</span></td><td class="n" data-l="Questions">${t.n}</td><td class="n" data-l="Papers">${t.papers.size}/${nPapers}</td><td class="n" data-l="Est. importance">${(t.w * 100 / totalW).toFixed(1)}%</td></tr>`).join('')}</tbody></table></div></div>
+      <div class="panel"><h3>Difficulty</h3><p class="note">Assigned during classification.</p>${bars(cnt('difficulty'))}</div>
+      <div class="panel"><h3>Question type</h3>${bars(cnt('question_type'))}</div>
+      <div class="panel"><h3>Subjects by year</h3><div class="scroll"><table class="stack"><thead><tr><th>Subject</th>${years.map(y => `<th class="n">${y} (${papersIn(y)} paper${papersIn(y) === 1 ? '' : 's'})</th>`).join('')}</tr></thead><tbody>
+        ${Object.entries(subjByYear).sort((a, b) => b[1].n - a[1].n).map(([s, r]) => `<tr><td data-l="Subject"><span class="dot" style="background:${famColor(r.code)}"></span> ${esc(s)}</td>${years.map(y => `<td class="n" data-l="${y}">${r[y] || 0}</td>`).join('')}</tr>`).join('')}</tbody></table></div></div>
+      <div class="panel"><h3>${KEA ? 'Jumbled OCR text by paper' : 'OCR checks by paper'}</h3><p class="note">${KEA ? 'Questions where the OCR joined parts of more than one question. Read these with the printed paper.' : 'Questions whose text should be compared with the scan.'}</p>${bars(byPaper)}</div>
+      ${KEA ? '' : `<div class="panel"><h3>Repeated questions</h3><p class="note">${dups.length} pairs found by comparing wording across all papers.</p>
+        <div class="list">${dups.map(d => `<div class="res"><div class="qmeta"><span class="chip">${d.a} · KPSC ${d.a_paper}</span><span class="chip">${d.b} · KPSC ${d.b_paper}</span><span class="chip">similarity ${d.similarity}</span></div><div class="q small">${esc(d.text)}</div><div class="res-actions"><button class="btn sm alt" type="button" data-dupp="${d.a},${d.b}">Quiz both</button></div></div>`).join('')}</div></div>`}
+      <div class="panel"><h3>Your accuracy by subject</h3>${accRows.length ? bars(accRows, {pct: true}) : '<div class="empty">Answer some questions in Quiz or Test to see this.</div>'}</div>
+      <div class="panel"><h3>Weak topics</h3><p class="note">Topics with at least 3 scored answers and under 60% accuracy.</p>
+        ${weak.length ? `<div class="list">${weak.map(w => `<div class="row" style="justify-content:space-between"><span><b>${esc(w.t.topic)}</b> <span class="muted small">· ${esc(w.t.subject)} · ${w.st.acc}% of ${w.st.ok + w.st.no}</span></span><button class="btn sm alt" type="button" data-weak="${w.ids.join(',')}" data-wt="${esc(w.t.topic)}">Quiz</button></div>`).join('')}</div>` : '<div class="empty">No weak topics yet.</div>'}</div>
+      <div class="panel"><h3>Quiz and test history</h3>${hist.length ? `<div class="scroll"><table class="stack"><thead><tr><th>When</th><th>Type</th><th>Scope</th><th class="n">Correct</th><th class="n">Accuracy</th><th class="n">Score</th></tr></thead><tbody>${hist.map(s => `<tr><td>${esc(new Date(s.t).toLocaleString())}</td><td>${esc(s.kind)}</td><td>${esc(s.title)}</td><td class="n">${s.ok}/${s.n}</td><td class="n">${s.acc ?? '–'}${s.acc != null ? '%' : ''}</td><td class="n">${s.score != null ? (+s.score.toFixed(2)) + '/' + s.max : '–'}</td></tr>`).join('')}</tbody></table></div>` : '<div class="empty">No sessions yet.</div>'}</div>
+    </div></div></div>`;
+};
+
+/* ---------- reports ---------- */
+App.RENDER.reports = () => {
+  if (!App.meta.reports) { renderReportsBasic(); return; }
+  const R = App.meta.reports, qs = App.qs;
+  const totPages = R.papers.reduce((s, p) => s + p.pages, 0);
+  const instr = R.papers.reduce((s, p) => s + p.instruction_pages.length, 0);
+  const withOpts = R.papers.reduce((s, p) => s + p.with_options, 0);
+  const flagged = qs.filter(q => q.verification_status.startsWith('OCR')).length;
+  const kn = qs.filter(q => q.question_kn).length;
+  const layoutName = {english: 'English only', interleaved: 'English and Kannada per question', separate: 'English and Kannada on facing pages'};
+  const paperRows = R.papers.map(p => `<tr><td>KPSC ${p.paper} · ${p.year}</td><td>${esc(p.title)}</td><td>${esc(p.file)}</td><td class="n">${p.pages}</td><td class="n">${p.instruction_pages.join(', ')}</td><td>${esc(layoutName[p.layout] || p.layout)}</td><td class="n">${p.expected}</td><td class="n">${p.extracted}</td><td class="n">${p.english}</td><td class="n">${p.kannada || '–'}</td><td class="n">${p.with_options}</td><td class="n">${p.ocr_flagged}</td><td class="n">${p.streams.reduce((s, x) => s + x.misread_numbers + x.structural.length, 0)}</td></tr>`).join('');
+  const issues = R.ocr_issues;
+  const subjIndex = App.subjects.map(s => `<details><summary><b>${esc(s.name)}</b> · ${s.qs.length} questions</summary><div style="padding:6px 0 12px 16px">${Object.entries(s.sections).map(([sec, topics]) => `<p class="small" style="margin:6px 0"><b>${esc(sec)}</b>: ${Object.entries(topics).map(([t, l]) => `${esc(t)} (${l.length})`).join(' · ')}</p>`).join('')}</div></details>`).join('');
+  const topicIndex = App.subjects.map(s => Object.entries(s.sections).map(([sec, topics]) => Object.entries(topics).map(([t, l]) => `<tr><td>${esc(s.name)}</td><td>${esc(sec)}</td><td>${esc(t)}</td><td class="n">${l.length}</td><td class="small">${l.map(q => `<a href="#search" data-idq="${q.question_id}">${q.question_id}</a>`).join(', ')}</td></tr>`).join('')).join('')).join('');
+  $('#v-reports').innerHTML = `<div class="band"><div class="wrap"><h2>Reports and data</h2>
+    <div class="row scroll" style="margin:14px 0 6px;flex-wrap:nowrap">${[['rec', 'Reconciliation'], ['ver', 'Verification by paper'], ['ocr', 'OCR issues'], ['dup', 'Repeated questions'], ['sidx', 'Subject index'], ['tidx', 'Topic index'], ['data', 'Data tools']].map(([id, l]) => `<a class="chip" href="#reports" data-jump="r-${id}">${l}</a>`).join('')}</div>
+
+    <section id="r-rec" class="section-block"><h3>Final question count reconciliation</h3>
+      <div class="stats" style="margin-top:12px">
+        <div class="stat"><b>${totPages}</b><span>Pages examined</span></div>
+        <div class="stat"><b>${instr}</b><span>Instruction / rough-work pages</span></div>
+        <div class="stat"><b>${fmt(R.papers.length * 100)}</b><span>Questions printed (15 × 1–100)</span></div>
+        <div class="stat good"><b>${fmt(qs.length)}</b><span>Questions extracted</span></div>
+        <div class="stat"><b>0</b><span>Missing or unreadable</span></div>
+        <div class="stat"><b>${fmt(withOpts)}</b><span>With all 4 options parsed</span></div>
+        <div class="stat"><b>${fmt(kn)}</b><span>With Kannada text</span></div>
+        <div class="stat bad"><b>${fmt(flagged)}</b><span>OCR verification required</span></div>
+        <div class="stat"><b>${R.duplicates.length}</b><span>Repeated pairs (kept)</span></div>
+      </div>
+      <p class="note">Every paper prints questions 1 to 100. All 1,500 numbers were found in sequence; ${R.number_fills.length} question numbers were misread by OCR and were recovered from their position between neighbours (listed below). Every question has a unique ID (KPSC_0001 to KPSC_1500) and a link to its scan, so nothing depends on the OCR alone. ${R.kn_missing.length} Kannada versions in bilingual papers could not be separated from the scan; their scan is still attached.</p>
+    </section>
+
+    <section id="r-ver" class="section-block"><h3>Extraction verification by paper</h3>
+      <div class="scroll"><table class="stack"><thead><tr><th>Paper</th><th>Title</th><th>File</th><th class="n">Pages</th><th class="n">Skipped pages</th><th>Layout</th><th class="n">Expected</th><th class="n">Extracted</th><th class="n">English</th><th class="n">Kannada</th><th class="n">4 options</th><th class="n">OCR check</th><th class="n">Numbers recovered</th></tr></thead><tbody>${paperRows}</tbody></table></div>
+      <details class="raw"><summary>Question numbers recovered from position (${R.number_fills.length})</summary><p class="small">${R.number_fills.map(x => `${x.id} (KPSC ${x.paper} Q${x.q}, ${x.how === 'structural' ? 'number not printed in OCR' : 'misread digits'})`).join(' · ')}</p></details>
+      <details class="raw"><summary>Kannada version not separated (${R.kn_missing.length})</summary><p class="small">${R.kn_missing.map(x => `${x.id} (KPSC ${x.paper} Q${x.q})`).join(' · ') || 'None'}</p></details>
+    </section>
+
+    <section id="r-ocr" class="section-block"><h3>Unreadable / OCR issue report</h3>
+      <p class="note">${issues.length} questions carry at least one note. “OCR verification required” (${flagged}) means compare the text with the scan before trusting it; the scan opens automatically on those questions.</p>
+      <div class="scroll" style="max-height:520px;overflow:auto"><table class="stack"><thead><tr><th>ID</th><th>Paper</th><th class="n">Q</th><th>Notes</th></tr></thead><tbody>${issues.map(i => `<tr><td><a href="#search" data-idq="${i.id}">${i.id}</a></td><td>KPSC ${i.paper}</td><td class="n">${i.q}</td><td class="small">${esc(i.flags.join('; '))}</td></tr>`).join('')}</tbody></table></div>
+    </section>
+
+    <section id="r-dup" class="section-block"><h3>Repeated-question report</h3>
+      <p class="note">Found by comparing word pairs in question and options. All copies are kept in the bank.</p>
+      <div class="scroll"><table class="stack"><thead><tr><th>First</th><th>Repeat</th><th class="n">Similarity</th><th>Question</th></tr></thead><tbody>${R.duplicates.map(d => `<tr><td><a href="#search" data-idq="${d.a}">${d.a}</a> · ${d.a_paper}</td><td><a href="#search" data-idq="${d.b}">${d.b}</a> · ${d.b_paper}</td><td class="n">${d.similarity}</td><td class="small">${esc(d.text)}</td></tr>`).join('')}</tbody></table></div>
+    </section>
+
+    <section id="r-sidx" class="section-block"><h3>Subject-wise question index</h3>${subjIndex}</section>
+    <section id="r-tidx" class="section-block"><h3>Topic-wise question index</h3>
+      <div class="scroll" style="max-height:560px;overflow:auto"><table class="stack"><thead><tr><th>Subject</th><th>Section</th><th>Topic</th><th class="n">Questions</th><th>Question IDs</th></tr></thead><tbody>${topicIndex}</tbody></table></div></section>
+
+    ${dataToolsHTML()}
+  </div></div>`;
+  bindDataTools();
+};
+function subjIndexHTML() {
+  return App.subjects.map(s => `<details><summary><b>${esc(s.name)}</b> · ${s.qs.length} questions</summary><div style="padding:6px 0 12px 16px">${Object.entries(s.sections).map(([sec, topics]) => `<p class="small" style="margin:6px 0"><b>${esc(sec)}</b>: ${Object.entries(topics).map(([t, l]) => `${esc(t)} (${l.length})`).join(' · ')}</p>`).join('')}</div></details>`).join('');
+}
+function topicIndexHTML() {
+  return App.subjects.map(s => Object.entries(s.sections).map(([sec, topics]) => Object.entries(topics).map(([t, l]) => `<tr><td data-l="Subject">${esc(s.name)}</td><td data-l="Section">${esc(sec)}</td><td data-l="Topic">${esc(t)}</td><td class="n" data-l="Questions">${l.length}</td><td class="small" data-l="IDs">${l.map(q => `<a href="#search" data-idq="${q.question_id}">${q.question_id}</a>`).join(', ')}</td></tr>`).join('')).join('')).join('');
+}
+function dataToolsHTML() {
+  return `<section id="r-data" class="section-block"><h3>Data tools</h3>
+      <div class="cards">
+        ${window.QB_OFFLINE ? '' : `<div class="card"><h4>Offline HTML</h4><p class="small muted">The whole site as one HTML file. It opens in any browser without internet.</p><div class="row"><button class="btn sm yellow" type="button" data-dt="html-full">Full with scans (17 MB)</button><button class="btn sm alt" type="button" data-dt="html-lite">Lite (2 MB)</button></div></div>`}
+        <div class="card"><h4>Question bank</h4><p class="small muted">The full ${esc(App.board)} dataset (${fmt(App.qs.length)} records) as JSON.</p><button class="btn sm" type="button" data-dt="bank">Download questions.json</button></div>
+        <div class="card"><h4>Reports</h4><p class="small muted">${App.meta.reports ? 'Reconciliation, verification, OCR issues, repeats and indexes' : 'Paper summary, translation counts and indexes'} as Markdown.</p><button class="btn sm" type="button" data-dt="reports">Download reports.md</button></div>
+        <div class="card"><h4>Back up your progress</h4><p class="small muted">${Object.keys(App.st.attempts).length} answered questions, ${Object.keys(App.st.review).length} marked, ${App.st.sessions.length} sessions (KPSC and KEA together).</p><button class="btn sm" type="button" data-dt="export">Export progress JSON</button></div>
+        <div class="card"><h4>Restore progress</h4><p class="small muted">Load a progress backup made here.</p><label class="btn sm alt" style="display:inline-grid;place-items:center">Import progress JSON<input type="file" accept=".json,application/json" id="impProg" hidden></label></div>
+        <div class="card"><h4>Use a corrected bank</h4><p class="small muted">Load an edited questions.json for this visit only.</p><label class="btn sm alt" style="display:inline-grid;place-items:center">Load questions JSON<input type="file" accept=".json,application/json" id="impBank" hidden></label></div>
+        <div class="card"><h4>Start fresh</h4><p class="small muted">Clear answers, marks and history in this browser.</p><button class="btn sm red" type="button" data-dt="reset">Reset progress</button></div>
+      </div></section>`;
+}
+function bindDataTools() {
+  $('#impProg').addEventListener('change', e => readFile(e.target.files[0], data => {
+    if (!data || typeof data.attempts !== 'object') { App.toast('That file is not a progress backup'); return; }
+    App.st.attempts = Object.assign(App.st.attempts, data.attempts || {});
+    App.st.review = Object.assign(App.st.review, data.review || {});
+    const seen = new Set((App.st.sessions || []).map(s => s.t + '|' + s.title));
+    App.st.sessions = (App.st.sessions || []).concat((data.sessions || []).filter(s => !seen.has(s.t + '|' + s.title)));
+    App.persist(); App.toast('Progress imported'); App.RENDER.reports();
+  }));
+  $('#impBank').addEventListener('change', e => readFile(e.target.files[0], data => {
+    if (!Array.isArray(data) || !data.length || !data[0].question_id) { App.toast('That file is not a question bank'); return; }
+    data.forEach(q => { q.board = q.board || App.board; });
+    App.session = null; App.test = null; App.stopTimer && App.stopTimer();
+    App.setData(data); App.toast(`Loaded ${data.length} questions for this visit`); App.RENDER.reports();
+  }));
+}
+/* KEA has no extraction reports; show what the data does hold */
+function renderReportsBasic() {
+  const qs = App.qs;
+  const printedEn = qs.filter(q => q.mt_side === 'kn').length, printedKn = qs.filter(q => q.mt_side === 'en').length;
+  const both = qs.filter(q => q.question && q.question_kn).length;
+  const jumbled = qs.filter(q => q.ocr_garbled);
+  const rows = App.meta.papers.map(p => {
+    const l = qs.filter(q => q.paper_code === p.code);
+    return `<tr><td data-l="Paper">${esc(p.title)}</td><td class="n" data-l="Year">${p.year}</td><td class="n" data-l="Questions">${l.length}</td><td class="n" data-l="Printed in English">${l.filter(q => q.mt_side === 'kn').length}</td><td class="n" data-l="Printed in Kannada">${l.filter(q => q.mt_side === 'en').length}</td><td class="n" data-l="Jumbled OCR">${l.filter(q => q.ocr_garbled).length}</td></tr>`;
+  }).join('');
+  const tr = App.meta.translation;
+  $('#v-reports').innerHTML = `<div class="band"><div class="wrap"><h2>Reports and data</h2>
+    <div class="row scroll" style="margin:14px 0 6px;flex-wrap:nowrap">${[['sum', 'Summary'], ['pap', 'Papers'], ['jum', 'Jumbled OCR'], ['sidx', 'Subject index'], ['tidx', 'Topic index'], ['data', 'Data tools']].map(([id, l]) => `<a class="chip" href="#reports" data-jump="r-${id}">${l}</a>`).join('')}</div>
+    <section id="r-sum" class="section-block"><h3>Summary</h3>
+      <div class="stats" style="margin-top:12px">
+        <div class="stat"><b>${App.meta.papers.length}</b><span>Papers</span></div>
+        <div class="stat good"><b>${fmt(qs.length)}</b><span>Questions</span></div>
+        <div class="stat"><b>${fmt(printedEn)}</b><span>Printed in English</span></div>
+        <div class="stat"><b>${fmt(printedKn)}</b><span>Printed in Kannada</span></div>
+        <div class="stat"><b>${fmt(both)}</b><span>Now in both languages</span></div>
+        <div class="stat bad"><b>${fmt(jumbled.length)}</b><span>Jumbled OCR text</span></div>
+        <div class="stat"><b>0</b><span>With an official answer key</span></div>
+      </div>
+      <p class="note">KEA questions were read by OCR from scanned papers. Each paper printed a question in one language only, so the other language was made by machine translation${tr ? ` (${esc(tr.model)}, run offline)` : ''}. A chip on each question shows which side is machine-made. Check key terms against the printed paper before you rely on them.</p>
+    </section>
+    <section id="r-pap" class="section-block"><h3>Papers</h3>
+      <div class="scroll"><table class="stack"><thead><tr><th>Paper</th><th class="n">Year</th><th class="n">Questions</th><th class="n">Printed in English</th><th class="n">Printed in Kannada</th><th class="n">Jumbled OCR</th></tr></thead><tbody>${rows}</tbody></table></div>
+    </section>
+    <section id="r-jum" class="section-block"><h3>Jumbled OCR text (${jumbled.length})</h3>
+      <p class="note">In these questions the OCR joined parts of more than one question, or mixed in stray marks. They stay in the bank, but read them with the printed paper.</p>
+      <div class="scroll" style="max-height:420px;overflow:auto"><table class="stack"><thead><tr><th>ID</th><th>Paper</th><th class="n">Q</th></tr></thead><tbody>${jumbled.map(q => `<tr><td data-l="ID"><a href="#search" data-idq="${q.question_id}">${q.question_id}</a></td><td data-l="Paper">${esc(q.paper_title)}</td><td class="n" data-l="Q">${q.original_question_number}</td></tr>`).join('')}</tbody></table></div>
+    </section>
+    <section id="r-sidx" class="section-block"><h3>Subject-wise question index</h3>${subjIndexHTML()}</section>
+    <section id="r-tidx" class="section-block"><h3>Topic-wise question index</h3>
+      <div class="scroll" style="max-height:560px;overflow:auto"><table class="stack"><thead><tr><th>Subject</th><th>Section</th><th>Topic</th><th class="n">Questions</th><th>Question IDs</th></tr></thead><tbody>${topicIndexHTML()}</tbody></table></div></section>
+    ${dataToolsHTML()}
+  </div></div>`;
+  bindDataTools();
+}
+function readFile(f, cb) {
+  if (!f) return;
+  const r = new FileReader();
+  r.onload = () => { try { cb(JSON.parse(r.result)); } catch (e) { App.toast('Could not read that JSON file'); } };
+  r.readAsText(f);
+}
+function reportsMDBasic() {
+  const qs = App.qs, L = [];
+  L.push(`# ${App.board} Question Bank: report`, '', `${qs.length} questions from ${App.meta.papers.length} papers. Read by OCR from scanned papers; no official answer key.`, '');
+  L.push(`- Printed in English (Kannada by machine translation): ${qs.filter(q => q.mt_side === 'kn').length}`, `- Printed in Kannada (English by machine translation): ${qs.filter(q => q.mt_side === 'en').length}`, `- Jumbled OCR text: ${qs.filter(q => q.ocr_garbled).length}`, '');
+  L.push('## Papers', '', '| Paper | Year | Questions |', '|---|---|---|');
+  App.meta.papers.forEach(p => L.push(`| ${p.title} | ${p.year} | ${qs.filter(q => q.paper_code === p.code).length} |`));
+  L.push('', '## Jumbled OCR text', '');
+  qs.filter(q => q.ocr_garbled).forEach(q => L.push(`- ${q.question_id}: ${q.paper_title} Q${q.original_question_number}`));
+  L.push('', '## Subject-wise and topic-wise index', '');
+  App.subjects.forEach(s => {
+    L.push(`### ${s.name} (${s.qs.length})`, '');
+    Object.entries(s.sections).forEach(([sec, topics]) => {
+      L.push(`**${sec}**`, '');
+      Object.entries(topics).forEach(([t, l]) => L.push(`- ${t} (${l.length}): ${l.map(q => q.question_id).join(', ')}`));
+      L.push('');
+    });
+  });
+  return L.join('\n');
+}
+function reportsMD() {
+  if (!App.meta.reports) return reportsMDBasic();
+  const R = App.meta.reports, qs = App.qs;
+  const L = [];
+  L.push('# KPSC Master Question Bank: extraction reports', '', `Generated ${App.meta.generated}. ${qs.length} questions from ${R.papers.length} papers.`, '');
+  L.push('## Final question count reconciliation', '', `- Pages examined: ${R.papers.reduce((s, p) => s + p.pages, 0)}`, `- Questions printed: ${R.papers.length * 100} (each paper numbered 1-100)`, `- Questions extracted: ${qs.length}`, '- Missing or unreadable: 0 (every question has text or, at minimum, its original scan)',
+    `- Questions with all four options parsed: ${R.papers.reduce((s, p) => s + p.with_options, 0)}`, `- OCR verification required: ${qs.filter(q => q.verification_status.startsWith('OCR')).length}`, `- Repeated pairs (kept): ${R.duplicates.length}`, `- Answers: ${qs.filter(q => q.correct_answer).length} solved by Claude (not the official KPSC key); ${qs.filter(q => !q.correct_answer).length} without an answer`, '');
+  L.push('## Extraction verification by paper', '', '| Paper | Year | File | Pages | Skipped pages | Layout | Expected | Extracted | English | Kannada | 4 options | OCR check | Numbers recovered |', '|---|---|---|---|---|---|---|---|---|---|---|---|---|');
+  R.papers.forEach(p => L.push(`| ${p.paper} ${p.title} | ${p.year} | ${p.file} | ${p.pages} | ${p.instruction_pages.join(', ')} | ${p.layout} | ${p.expected} | ${p.extracted} | ${p.english} | ${p.kannada} | ${p.with_options} | ${p.ocr_flagged} | ${p.streams.reduce((s, x) => s + x.misread_numbers + x.structural.length, 0)} |`));
+  L.push('', '## OCR issue report', '', '| ID | Paper | Q | Notes |', '|---|---|---|---|');
+  R.ocr_issues.forEach(i => L.push(`| ${i.id} | ${i.paper} | ${i.q} | ${i.flags.join('; ')} |`));
+  L.push('', '## Repeated-question report', '', '| First | Repeat | Similarity | Question |', '|---|---|---|---|');
+  R.duplicates.forEach(d => L.push(`| ${d.a} (${d.a_paper}) | ${d.b} (${d.b_paper}) | ${d.similarity} | ${d.text.replace(/\|/g, '/')} |`));
+  L.push('', '## Question numbers recovered from position', '');
+  R.number_fills.forEach(x => L.push(`- ${x.id}: KPSC ${x.paper} Q${x.q} (${x.how})`));
+  L.push('', '## Kannada version not separated', '');
+  R.kn_missing.forEach(x => L.push(`- ${x.id}: KPSC ${x.paper} Q${x.q}`));
+  L.push('', '## Subject-wise and topic-wise index', '');
+  App.subjects.forEach(s => {
+    L.push(`### ${s.name} (${s.qs.length})`, '');
+    Object.entries(s.sections).forEach(([sec, topics]) => {
+      L.push(`**${sec}**`, '');
+      Object.entries(topics).forEach(([t, l]) => L.push(`- ${t} (${l.length}): ${l.map(q => q.question_id).join(', ')}`));
+      L.push('');
+    });
+  });
+  return L.join('\n');
+}
+document.addEventListener('click', async e => {
+  const t = e.target.closest('button,a'); if (!t) return;
+  const d = t.dataset;
+  if (d.jump) { e.preventDefault(); const s = document.getElementById(d.jump); if (s) s.scrollIntoView({behavior: 'smooth'}); return; }
+  if (d.idq) { e.preventDefault(); Object.assign(App.sf, {text: d.idq, subject: '', topic: '', sub: '', year: '', paper: '', diff: '', type: '', qno: '', status: '', page: 0}); App.go('search'); return; }
+  if (d.dupp) { App.startPractice(d.dupp.split(','), 'Repeated question pair'); return; }
+  if (d.weak) { App.startPractice(d.weak.split(','), 'Weak topic: ' + d.wt); return; }
+  const pre = String(App.board || 'kpsc').toLowerCase();
+  if (d.dt === 'bank') {
+    /* the questions in memory are the ones on screen (and include the KEA translations) */
+    App.saveFile(pre + '_questions.json', JSON.stringify(App.qs)); return;
+  }
+  if (d.dt === 'html-full' || d.dt === 'html-lite') { App.downloadHTML(d.dt.slice(5)); return; }
+  if (d.dt === 'reports') { App.saveFile(pre + '_reports.md', reportsMD(), 'text/markdown'); return; }
+  if (d.dt === 'export') { App.saveFile('question_bank_progress_backup.json', JSON.stringify({app: 'kpsc-master-qb', saved: new Date().toISOString(), attempts: App.st.attempts, review: App.st.review, sessions: App.st.sessions}, null, 1)); return; }
+  if (d.dt === 'reset') {
+    App.modal('Reset all progress?', '<p>This clears every answer, review mark and session saved in this browser. Export a backup first if you may want it back.</p>',
+      [{label: 'Cancel'}, {label: 'Reset', cls: 'red', fn: () => { App.st.attempts = {}; App.st.review = {}; App.st.sessions = []; App.persist(); App.toast('Progress cleared'); App.RENDER.reports(); }}]);
+  }
+});
+}
+
+</script>
+
+<script>
+/* Homepage + board routing. Homepage matches the reference design.
+   Routes (separate URLs): #home, #kpsc, #kea. Section tabs keep their hashes.
+   Visual + navigation only; question/quiz/test logic unchanged. */
+(function () {
+  var App = window.QB;
+  if (!App) return;
+  var $ = App.$, esc = App.esc;
+
+  /* ---- data wiring ---- */
+  function tag(qs, b) { qs.forEach(function (q) { q.board = b; }); return qs; }
+  var KPSC = (window.QB_DATA && window.QB_DATA.questions) || [];
+  var KEA = (window.KEA_DATA && window.KEA_DATA.questions) || [];
+  tag(KPSC, 'KPSC'); tag(KEA, 'KEA');
+  var META = { KPSC: (window.QB_DATA && window.QB_DATA.meta) || { papers: [] },
+               KEA: (window.KEA_DATA && window.KEA_DATA.meta) || { papers: [] } };
+  var ALLQ = { KPSC: KPSC, KEA: KEA };
+  App.boards = {
+    KPSC: { title: 'KPSC', name: 'Karnataka Public Service Commission', q: KPSC.length },
+    KEA: { title: 'KEA', name: 'Karnataka Examinations Authority', q: KEA.length }
+  };
+
+  function savedBoard() {
+    var b = null;
+    try { b = (App.st && App.st.settings && App.st.settings.board) || localStorage.getItem('qb_board'); } catch (e) { }
+    return b === 'KEA' || b === 'KPSC' ? b : 'KPSC';
+  }
+  function remember(b) { try { if (App.st && App.st.settings) App.st.settings.board = b; localStorage.setItem('qb_board', b); if (App.persist) App.persist(); } catch (e) { } }
+  App.savedBoard = savedBoard;
+
+  /* ---- SVG assets (original gold art; no copyrighted marks/photos) ---- */
+  function gdefs(id) { return '<defs><linearGradient id="' + id + '" x1="0" y1="0" x2="1" y2="1">' +
+    '<stop offset="0" stop-color="#E7CE93"/><stop offset="0.5" stop-color="#D6B46A"/><stop offset="1" stop-color="#B8924A"/></linearGradient></defs>'; }
+  var SVG = {
+    logo: '<svg viewBox="0 0 48 46" aria-hidden="true">' + gdefs('hpgL') +
+      '<g fill="none" stroke="url(#hpgL)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round">' +
+      '<path d="M24 9 L41 16 L24 23 L7 16 Z"/><path d="M13 19 V26 Q24 31 35 26 V19"/><path d="M41 16 V24"/>' +
+      '<path d="M7 31 Q15 27 24 31 Q33 27 41 31 L41 39 Q33 35 24 39 Q15 35 7 39 Z"/><path d="M24 31 V39"/></g></svg>',
+    map: '<svg viewBox="0 0 300 420" class="hp-map" aria-hidden="true">' +
+      '<path d="M150 14 Q176 24 172 52 Q190 60 184 92 Q206 104 196 140 Q214 158 200 196 ' +
+      'Q214 230 196 258 Q208 300 178 326 Q186 360 150 384 Q120 372 118 344 Q92 352 86 322 ' +
+      'Q60 320 66 288 Q44 272 58 240 Q40 214 60 188 Q46 160 70 140 Q60 108 92 100 ' +
+      'Q96 66 126 62 Q128 32 150 14 Z" fill="currentColor" stroke="currentColor" stroke-width="1.5"/></svg>',
+    building: '<svg viewBox="0 0 460 330" class="hp-building" aria-hidden="true">' + gdefs('hpgB') +
+      '<g fill="none" stroke="url(#hpgB)" stroke-width="1.5" stroke-linejoin="round">' +
+      '<path d="M18 312 H442 M46 312 V296 H414 V312 M74 296 V282 H386 V296"/>' +
+      '<rect x="96" y="158" width="268" height="124"/>' +
+      '<path d="M86 146 H374 V158 H86 Z"/>' +
+      '<path d="M112 158 V282 M138 158 V282 M164 158 V282 M230 158 V282 M296 158 V282 M322 158 V282 M348 158 V282"/>' +
+      '<rect x="196" y="110" width="68" height="36"/>' +
+      '<path d="M192 110 Q230 52 268 110 Z"/>' +
+      '<path d="M230 52 V34" stroke-width="1.8"/><circle cx="230" cy="30" r="4.5"/>' +
+      '<path d="M116 158 Q140 120 164 158"/><path d="M296 158 Q320 120 344 158"/>' +
+      '<rect x="206" y="196" width="48" height="86"/><path d="M206 196 Q230 170 254 196"/>' +
+      '</g></svg>',
+    kpsc: '<svg viewBox="0 0 48 48" aria-hidden="true">' + gdefs('hpgK') +
+      '<g fill="none" stroke="url(#hpgK)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round">' +
+      '<circle cx="24" cy="24" r="20"/><path d="M11 36 H37 M14 36 V19 M20 36 V19 M28 36 V19 M34 36 V19"/>' +
+      '<path d="M10 18 L24 9 L38 18 Z"/></g></svg>',
+    coin: '<svg viewBox="0 0 20 20" aria-hidden="true" class="hp-coin"><g fill="none" stroke="currentColor" stroke-width="1.4">' +
+      '<ellipse cx="10" cy="6" rx="7" ry="3"/><path d="M3 6 V12 Q3 15 10 15 Q17 15 17 12 V6"/><path d="M3 9 Q3 12 10 12 Q17 12 17 9"/></g></svg>',
+    ul: '<svg class="hp-ul" viewBox="0 0 320 22" preserveAspectRatio="none" aria-hidden="true">' + gdefs('hpgU') +
+      '<path d="M6 14 Q90 3 165 10 Q245 17 314 6" fill="none" stroke="url(#hpgU)" stroke-width="4" stroke-linecap="round"/></svg>',
+    home: '<svg viewBox="0 0 24 24"><path d="M3 11l9-8 9 8"/><path d="M5 10v10h14V10"/></svg>',
+    bank: '<svg viewBox="0 0 24 24"><path d="M3 21h18"/><path d="M5 21V8l7-4 7 4v13"/><path d="M9 21v-4h6v4"/><path d="M8.5 11h.01M12 11h.01M15.5 11h.01"/></svg>',
+    cap: '<svg viewBox="0 0 24 24"><path d="M22 9.5L12 4.5 2 9.5l10 5 10-5z"/><path d="M6 11.5V17c0 1.2 2.7 2.8 6 2.8s6-1.6 6-2.8v-5.5"/></svg>',
+    tests: '<svg viewBox="0 0 24 24"><path d="M7 3h7l5 5v13H7z"/><path d="M14 3v6h6"/><path d="M10 13h6M10 17h4"/></svg>',
+    about: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.6h.01"/></svg>',
+    moon: '<svg viewBox="0 0 24 24"><path d="M21 12.8A8.5 8.5 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>',
+    sun: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.2"/><path d="M12 2v2.4M12 19.6V22M2 12h2.4M19.6 12H22M4.9 4.9l1.7 1.7M17.4 17.4l1.7 1.7M19.1 4.9l-1.7 1.7M6.6 17.4l-1.7 1.7"/></svg>',
+    swoosh: '<svg viewBox="0 0 1200 70" preserveAspectRatio="none" class="hp-flourish" aria-hidden="true">' + gdefs('hpgF') +
+      '<g fill="none" stroke="url(#hpgF)" stroke-width="2" stroke-linecap="round">' +
+      '<path d="M40 54 Q320 22 540 46 Q575 50 585 36"/><path d="M80 60 Q340 34 520 52"/>' +
+      '<path d="M1160 54 Q880 22 660 46 Q625 50 615 36"/><path d="M1120 60 Q860 34 680 52"/>' +
+      '<path d="M588 30 L600 20 L612 30 L600 40 Z" fill="url(#hpgF)"/></g></svg>'
+  };
+
+  function themeIsLight() { return document.documentElement.getAttribute('data-theme') === 'light'; }
+
+  /* ---------- HOMEPAGE ---------- */
+  function navItem(id, label, icon, active) {
+    return '<a href="#' + id + '" data-hp="' + id + '"' + (active ? ' class="on"' : '') + '>' +
+      '<span class="ico">' + icon + '</span><span>' + label + '</span></a>';
+  }
+  function cardHTML(b) {
+    var o = App.boards[b];
+    var emblem = b === 'KPSC' ? SVG.kpsc : '<span class="hp-kea">KEA</span>';
+    return '<button type="button" class="hp-card" data-board-pick="' + b + '">' +
+      '<span class="hp-emblem">' + emblem + '</span>' +
+      '<span class="hp-vline"></span>' +
+      '<span class="hp-cbody">' +
+      '<span class="hp-k">' + esc(o.title) + '</span>' +
+      '<span class="hp-org">' + esc(o.name) + '</span>' +
+      '<span class="hp-badge">' + SVG.coin + o.q.toLocaleString() + '+ Questions</span>' +
+      '<span class="hp-explore">Explore ' + esc(o.title) + ' &rarr;</span>' +
+      '</span></button>';
+  }
+  function showHome() {
+    var ov = $('#boardLanding');
+    if (!ov) { ov = document.createElement('div'); ov.id = 'boardLanding'; ov.className = 'board-landing'; document.body.appendChild(ov); }
+    ov.innerHTML =
+      '<div class="hp">' +
+        '<div class="hp-bg">' + SVG.map + SVG.building + SVG.swoosh + '</div>' +
+        '<header class="hp-top">' +
+          '<a class="hp-logo" href="#home" data-hp="home">' + SVG.logo +
+            '<span class="hp-logo-t">Karnataka Exam<b>Question Bank</b></span></a>' +
+          '<nav class="hp-nav" aria-label="Main">' +
+            navItem('home', 'Home', SVG.home, true) +
+            navItem('kpsc', 'KPSC', SVG.bank, false) +
+            navItem('kea', 'KEA', SVG.cap, false) +
+            navItem('tests', 'Practice Tests', SVG.tests, false) +
+            navItem('about', 'About', SVG.about, false) +
+          '</nav>' +
+          '<div class="hp-right"><span class="hp-sep"></span>' +
+            '<button type="button" class="hp-toggle' + (themeIsLight() ? ' light' : '') + '" id="hpToggle" aria-label="Switch theme">' +
+            '<span class="hp-knob">' + (themeIsLight() ? SVG.sun : SVG.moon) + '</span></button></div>' +
+        '</header>' +
+        '<main class="hp-hero">' +
+          '<div class="hp-label"><i></i>KARNATAKA EXAM QUESTION BANK<i></i></div>' +
+          '<h1 class="hp-title"><span>Choose Your Exam.</span>' +
+            '<span class="gold">Prepare for Success.' + SVG.ul + '</span></h1>' +
+          '<p class="hp-sub">Explore previous-year questions, practice topic-wise and improve your exam performance.</p>' +
+          '<div class="hp-cards">' + cardHTML('KPSC') + cardHTML('KEA') + '</div>' +
+        '</main>' +
+      '</div>';
+    ov.hidden = false;
+
+    ov.querySelectorAll('[data-hp]').forEach(function (a) {
+      a.onclick = function (e) { e.preventDefault(); nav(a.dataset.hp); };
+    });
+    ov.querySelectorAll('[data-board-pick]').forEach(function (c) {
+      c.onclick = function () { nav(c.dataset.boardPick.toLowerCase()); };
+    });
+    var tg = ov.querySelector('#hpToggle');
+    if (tg) tg.onclick = toggleTheme;
+    syncNav();
+  }
+  function hideLanding() { var ov = $('#boardLanding'); if (ov) ov.hidden = true; }
+  App.showHome = showHome;
+  App.showLanding = showHome;   /* back-compat */
+  App.hideLanding = hideLanding;
+
+  function toggleTheme() {
+    var next = themeIsLight() ? 'dark' : 'light';
+    if (App.st && App.st.settings) App.st.settings.theme = next;
+    if (App.persist) App.persist();
+    if (App.applyTheme) App.applyTheme();
+    var tg = $('#hpToggle');
+    if (tg) { tg.classList.toggle('light', next === 'light'); var k = tg.querySelector('.hp-knob'); if (k) k.innerHTML = next === 'light' ? SVG.sun : SVG.moon; }
+  }
+
+  /* ---------- navigation ---------- */
+  function nav(route) {                 /* route: home|kpsc|kea|tests|about */
+    if (route === 'about') { showAbout(); return; }
+    if (route === 'tests') {
+      var b = App.board || savedBoard();
+      applyBoard(b); App.test = App.test && !App.test.done ? App.test : null; App.go('test'); return;
+    }
+    location.hash = '#' + route;        /* home | kpsc | kea -> handled by route() */
+  }
+
+  function showView(id) {
+    document.querySelectorAll('#app > .view').forEach(function (v) { v.hidden = v.id !== 'v-' + id; });
+    document.querySelectorAll('#tabs a').forEach(function (a) { a.classList.toggle('on', a.dataset.v === id); });
+    App.view = id;
+    var fn = App.RENDER[id]; if (fn) fn();
+    window.scrollTo(0, 0);
+  }
+
+  /* each board keeps its own quiz, test and search, so switching boards never mixes question IDs */
+  var STASH = {};
+  var FRESH_SEARCH = function () { return {text: '', subject: '', topic: '', sub: '', year: '', paper: '', diff: '', type: '', qno: '', status: '', page: 0}; };
+  function applyBoard(b) {
+    if (!App.boards[b]) b = 'KPSC';
+    if (App.board === b && App.qs.length) { hideLanding(); return; }
+    if (App.board) STASH[App.board] = {session: App.session, test: App.test, sf: App.sf, topicSel: App.topicSel, testPreset: App.testPreset};
+    if (App.stopTimer) App.stopTimer();
+    var s = STASH[b] || {};
+    App.session = s.session || null; App.test = s.test || null; App.sf = s.sf || FRESH_SEARCH();
+    App.topicSel = s.topicSel || null; App.testPreset = s.testPreset || null; App.searchIds = null;
+    App.board = b;
+    App.setData(ALLQ[b], META[b]);
+    remember(b);
+    var ld = $('#loading'); if (ld) ld.hidden = true;
+    hideLanding();
+    document.documentElement.setAttribute('data-board', b);
+    var t = $('#appTitle'); if (t) t.textContent = (App.boards[b].title) + ' Question Bank';
+    var s = $('#appSub'); if (s) s.textContent = App.boards[b].name + ' · previous-year questions, subject & topic wise';
+    syncNav();
+  }
+  function enterBoard(b) {
+    if (!App.boards[b]) b = 'KPSC';
+    applyBoard(b);
+    showView('dashboard');
+  }
+  App.enterBoard = enterBoard;
+  App.applyBoard = applyBoard;
+
+  function syncNav() {
+    document.querySelectorAll('#topNav [data-nav]').forEach(function (a) {
+      a.classList.toggle('on', a.dataset.nav === App.board);
+    });
+  }
+
+  /* ---------- About ---------- */
+  function showAbout() {
+    var body =
+      '<p>A preparation platform for Karnataka competitive exams. Browse previous-year questions ' +
+      'from <b>KPSC</b> and <b>KEA</b>, organised subject-wise and topic-wise, with quiz and timed test modes.</p>' +
+      '<p class="small muted">KPSC answers were solved with AI (not the official key). KEA questions were read ' +
+      'by OCR from scanned papers and carry no official key, so they run as practice. Each KEA question was printed in English ' +
+      'or in Kannada only; the other language was added by offline machine translation and is marked on each question. ' +
+      'Progress is saved only in this browser.</p>';
+    if (App.modal) App.modal('About this platform', body, [{ label: 'Close' }]);
+  }
+  App.showAbout = showAbout;
+
+  /* ---------- inner top nav (shown on KPSC/KEA pages) ---------- */
+  function injectNav() {
+    if ($('#topNav')) return;
+    var tabs = $('#tabs');
+    var el = document.createElement('nav');
+    el.id = 'topNav'; el.className = 'topnav'; el.setAttribute('aria-label', 'Main');
+    [['home', 'Home', SVG.home], ['KPSC', 'KPSC', SVG.bank], ['KEA', 'KEA', SVG.cap],
+     ['tests', 'Practice Tests', SVG.tests], ['about', 'About', SVG.about]].forEach(function (it) {
+      var a = document.createElement('a');
+      a.href = 'javascript:void 0'; a.dataset.nav = it[0];
+      a.innerHTML = '<span class="ico">' + it[2] + '</span><span>' + it[1] + '</span>';
+      a.onclick = function (e) {
+        e.preventDefault();
+        if (it[0] === 'KPSC' || it[0] === 'KEA') nav(it[0].toLowerCase());
+        else nav(it[0]);
+      };
+      el.appendChild(a);
+    });
+    if (tabs && tabs.parentNode) tabs.parentNode.insertBefore(el, tabs);
+  }
+
+  App.startBoards = function () {
+    injectNav();
+    var ld = $('#loading'); if (ld) ld.hidden = true;
+    /* Always open on the homepage. Clear any URL hash the browser restored
+       from a previous session so reopening the file never jumps past Home. */
+    if (location.hash && location.hash.toLowerCase() !== '#home') {
+      try { history.replaceState(null, '', location.pathname + location.search); } catch (e) { }
+    }
+    showHome();
+  };
+})();
+
+</script>
+<!-- PDF tools for the scanner load in the background so a slow or missing network never holds up the question bank -->
+<script async src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script async src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+<script>
+/* KPSC Master Question Bank: AI Paper Scanner (upload / camera / PDF, crop, straighten, enhance, de-shadow). */
+(function () {
+  const App = window.QB; if (!App) return;
+  const SC = { pages: [], cur: -1 };
+  const MAXDIM = 2200;
+  let drag = null;
+
+  function $(s) { return document.querySelector(s); }
+  function byId(s) { return document.getElementById(s); }
+  function busy(on) { const b = byId('scBusy'); if (b) b.innerHTML = on ? '<span class="sc-busy"><span class="sc-spin"></span>Working…</span>' : ''; }
+  function msg(t, ok) { const m = byId('scMsg'); if (m) { m.textContent = t || ''; m.style.color = ok ? 'var(--green)' : 'var(--muted)'; } }
+
+  /* ---------- load images / pdf ---------- */
+  function loadImg(file) { return new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = URL.createObjectURL(file); }); }
+  async function fileToCanvas(file) {
+    let bmp;
+    try { bmp = await createImageBitmap(file, { imageOrientation: 'from-image' }); }
+    catch (e) { bmp = await loadImg(file); }
+    let w = bmp.width, h = bmp.height;
+    const s = Math.min(1, MAXDIM / Math.max(w, h));
+    w = Math.round(w * s); h = Math.round(h * s);
+    const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+    cv.getContext('2d').drawImage(bmp, 0, 0, w, h);
+    return cv;
+  }
+  async function addPdf(file) {
+    if (!window.pdfjsLib) { App.toast('PDF support needs the internet and is still loading. Try again in a moment.'); return; }
+    try { if (!pdfjsLib.GlobalWorkerOptions.workerSrc) pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js'; } catch (e) {}
+    const buf = await file.arrayBuffer();
+    const pdf = await pdfjsLib.getDocument({ data: buf }).promise;
+    const base = (file.name || 'pdf').replace(/\.pdf$/i, '');
+    for (let i = 1; i <= pdf.numPages; i++) {
+      const page = await pdf.getPage(i);
+      const v0 = page.getViewport({ scale: 1 });
+      const scale = Math.min(2.2, MAXDIM / Math.max(v0.width, v0.height));
+      const vp = page.getViewport({ scale });
+      const cv = document.createElement('canvas'); cv.width = Math.round(vp.width); cv.height = Math.round(vp.height);
+      await page.render({ canvasContext: cv.getContext('2d'), viewport: vp }).promise;
+      addCanvasPage(cv, base + ' p' + i);
+    }
+  }
+
+  /* ---------- page model ---------- */
+  function defaultCorners(w, h) { const mx = w * 0.03, my = h * 0.03; return [[mx, my], [w - mx, my], [w - mx, h - my], [mx, h - my]]; }
+  function addCanvasPage(cv, name) {
+    const p = { img: cv, w: cv.width, h: cv.height, name: name || 'page', filter: 'magic', bright: 0, contrast: 0, corners: defaultCorners(cv.width, cv.height), warpCv: null, outCv: null, out: '' };
+    autoDetect(p);
+    SC.pages.push(p); SC.cur = SC.pages.length - 1;
+    process(p, true);
+    renderBody();
+  }
+
+  /* ---------- auto detect: trim large uniform borders ---------- */
+  function autoDetect(p) {
+    try {
+      const DW = Math.min(420, p.w), s = DW / p.w, DH = Math.round(p.h * s);
+      const t = document.createElement('canvas'); t.width = DW; t.height = DH;
+      t.getContext('2d').drawImage(p.img, 0, 0, DW, DH);
+      const d = t.getContext('2d').getImageData(0, 0, DW, DH).data;
+      const gray = (x, y) => { const i = (y * DW + x) * 4; return d[i] * 0.3 + d[i + 1] * 0.59 + d[i + 2] * 0.11; };
+      const rowVar = (y) => { let m = 0; for (let x = 0; x < DW; x++) m += gray(x, y); m /= DW; let v = 0; for (let x = 0; x < DW; x++) { const g = gray(x, y) - m; v += g * g; } return v / DW; };
+      const colVar = (x) => { let m = 0; for (let y = 0; y < DH; y++) m += gray(x, y); m /= DH; let v = 0; for (let y = 0; y < DH; y++) { const g = gray(x, y) - m; v += g * g; } return v / DH; };
+      const TH = 110;
+      let top = 0; while (top < DH * 0.45 && rowVar(top) < TH) top++;
+      let bot = DH - 1; while (bot > DH * 0.55 && rowVar(bot) < TH) bot--;
+      let left = 0; while (left < DW * 0.45 && colVar(left) < TH) left++;
+      let right = DW - 1; while (right > DW * 0.55 && colVar(right) < TH) right--;
+      const pad = 5;
+      top = Math.max(0, top - pad); left = Math.max(0, left - pad);
+      bot = Math.min(DH - 1, bot + pad); right = Math.min(DW - 1, right + pad);
+      if (right - left < DW * 0.3 || bot - top < DH * 0.3) { p.corners = defaultCorners(p.w, p.h); return; }
+      const X = (x) => x / s, Y = (y) => y / s;
+      p.corners = [[X(left), Y(top)], [X(right), Y(top)], [X(right), Y(bot)], [X(left), Y(bot)]];
+    } catch (e) { p.corners = defaultCorners(p.w, p.h); }
+  }
+
+  function rotate(dir) {
+    const p = SC.pages[SC.cur]; if (!p) return;
+    const w = p.h, h = p.w;
+    const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+    const c = cv.getContext('2d');
+    if (dir > 0) { c.translate(w, 0); c.rotate(Math.PI / 2); } else { c.translate(0, h); c.rotate(-Math.PI / 2); }
+    c.drawImage(p.img, 0, 0);
+    p.img = cv; p.w = w; p.h = h; autoDetect(p); process(p, true); drawStage();
+  }
+
+  /* ---------- perspective warp ---------- */
+  function dist(a, b) { return Math.hypot(a[0] - b[0], a[1] - b[1]); }
+  function gauss(A, b) {
+    const n = 8, M = A.map((r, i) => r.concat(b[i]));
+    for (let col = 0; col < n; col++) {
+      let piv = col; for (let r = col + 1; r < n; r++) if (Math.abs(M[r][col]) > Math.abs(M[piv][col])) piv = r;
+      const tmp = M[col]; M[col] = M[piv]; M[piv] = tmp;
+      const dv = M[col][col] || 1e-9;
+      for (let r = 0; r < n; r++) { if (r === col) continue; const f = M[r][col] / dv; for (let cc = col; cc <= n; cc++) M[r][cc] -= f * M[col][cc]; }
+    }
+    const x = []; for (let i = 0; i < n; i++) x[i] = M[i][n] / (M[i][i] || 1e-9); return x;
+  }
+  function solveH(dst, src) {
+    const A = [], b = [];
+    for (let i = 0; i < 4; i++) {
+      const x = dst[i][0], y = dst[i][1], X = src[i][0], Y = src[i][1];
+      A.push([x, y, 1, 0, 0, 0, -x * X, -y * X]); b.push(X);
+      A.push([0, 0, 0, x, y, 1, -x * Y, -y * Y]); b.push(Y);
+    }
+    const h = gauss(A, b); h.push(1); return h;
+  }
+  function warp(p) {
+    const [tl, tr, br, bl] = p.corners;
+    let W = Math.round(Math.max(dist(tl, tr), dist(bl, br)));
+    let H = Math.round(Math.max(dist(tl, bl), dist(tr, br)));
+    const s = Math.min(1, MAXDIM / Math.max(W, H));
+    W = Math.max(8, Math.round(W * s)); H = Math.max(8, Math.round(H * s));
+    const h = solveH([[0, 0], [W, 0], [W, H], [0, H]], p.corners);
+    const sdata = p.img.getContext('2d').getImageData(0, 0, p.w, p.h).data;
+    const out = document.createElement('canvas'); out.width = W; out.height = H;
+    const octx = out.getContext('2d'); const od = octx.createImageData(W, H); const o = od.data;
+    const pw = p.w, ph = p.h;
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const den = h[6] * x + h[7] * y + h[8];
+        const u = (h[0] * x + h[1] * y + h[2]) / den, v = (h[3] * x + h[4] * y + h[5]) / den;
+        const oi = (y * W + x) * 4;
+        if (u < 0 || v < 0 || u >= pw - 1 || v >= ph - 1) { o[oi] = o[oi + 1] = o[oi + 2] = 255; o[oi + 3] = 255; continue; }
+        const x0 = u | 0, y0 = v | 0, fx = u - x0, fy = v - y0;
+        const i00 = (y0 * pw + x0) * 4, i10 = i00 + 4, i01 = i00 + pw * 4, i11 = i01 + 4;
+        for (let c = 0; c < 3; c++) {
+          const a = sdata[i00 + c] * (1 - fx) + sdata[i10 + c] * fx;
+          const bb = sdata[i01 + c] * (1 - fx) + sdata[i11 + c] * fx;
+          o[oi + c] = a * (1 - fy) + bb * fy;
+        }
+        o[oi + 3] = 255;
+      }
+    }
+    octx.putImageData(od, 0, 0); return out;
+  }
+
+  /* ---------- enhance + shadow removal ---------- */
+  function illum(d, w, h, color) {
+    const SW = Math.max(1, Math.round(w / 16)), SH = Math.max(1, Math.round(h / 16));
+    const bg = new Float32Array(SW * SH), cnt = new Float32Array(SW * SH);
+    for (let y = 0; y < h; y++) { const gy = Math.min(SH - 1, (y * SH / h) | 0); for (let x = 0; x < w; x++) { const i = (y * w + x) * 4; const g = d[i] * 0.3 + d[i + 1] * 0.59 + d[i + 2] * 0.11; const gx = Math.min(SW - 1, (x * SW / w) | 0); bg[gy * SW + gx] += g; cnt[gy * SW + gx]++; } }
+    for (let i = 0; i < bg.length; i++) bg[i] = cnt[i] ? bg[i] / cnt[i] : 255;
+    const sm = bg.slice();
+    for (let y = 0; y < SH; y++) for (let x = 0; x < SW; x++) { let s = 0, n = 0; for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) { const yy = y + dy, xx = x + dx; if (yy >= 0 && yy < SH && xx >= 0 && xx < SW) { s += bg[yy * SW + xx]; n++; } } sm[y * SW + x] = s / n; }
+    const bgAt = (x, y) => { const gx = Math.min(SW - 1, (x * SW / w) | 0), gy = Math.min(SH - 1, (y * SH / h) | 0); return sm[gy * SW + gx] || 255; };
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4, b = Math.max(45, bgAt(x, y));
+      if (color) { for (let k = 0; k < 3; k++) { const v = d[i + k] / b * 245; d[i + k] = v > 255 ? 255 : v; } }
+      else { const g = d[i] * 0.3 + d[i + 1] * 0.59 + d[i + 2] * 0.11; let v = g / b * 245; v = v > 255 ? 255 : v; d[i] = d[i + 1] = d[i + 2] = v; }
+    }
+  }
+  function bradley(d, w, h) {
+    const g = new Float32Array(w * h); for (let i = 0, j = 0; j < g.length; i += 4, j++) g[j] = d[i];
+    const S = new Float64Array((w + 1) * (h + 1));
+    for (let y = 1; y <= h; y++) { let sum = 0; for (let x = 1; x <= w; x++) { sum += g[(y - 1) * w + (x - 1)]; S[y * (w + 1) + x] = S[(y - 1) * (w + 1) + x] + sum; } }
+    const r = Math.max(8, (w / 24) | 0), tfac = 0.87;
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const x1 = Math.max(0, x - r), y1 = Math.max(0, y - r), x2 = Math.min(w - 1, x + r), y2 = Math.min(h - 1, y + r);
+      const cnt = (x2 - x1 + 1) * (y2 - y1 + 1);
+      const sum = S[(y2 + 1) * (w + 1) + (x2 + 1)] - S[y1 * (w + 1) + (x2 + 1)] - S[(y2 + 1) * (w + 1) + x1] + S[y1 * (w + 1) + x1];
+      const i = (y * w + x) * 4, val = g[y * w + x] * cnt <= sum * tfac ? 0 : 255;
+      d[i] = d[i + 1] = d[i + 2] = val;
+    }
+  }
+  function applyFilter(cv, filter, bright, contrast) {
+    const w = cv.width, h = cv.height, ctx = cv.getContext('2d'), img = ctx.getImageData(0, 0, w, h), d = img.data;
+    if (filter === 'grayscale') { for (let i = 0; i < d.length; i += 4) { const g = d[i] * 0.3 + d[i + 1] * 0.59 + d[i + 2] * 0.11; d[i] = d[i + 1] = d[i + 2] = g; } }
+    else if (filter === 'magic') { illum(d, w, h, true); }
+    else if (filter === 'bw') { illum(d, w, h, false); bradley(d, w, h); }
+    if (bright || contrast) { const c = (contrast / 100) * 255, f = (259 * (c + 255)) / (255 * (259 - c)); for (let i = 0; i < d.length; i += 4) for (let k = 0; k < 3; k++) { let v = f * (d[i + k] - 128) + 128 + (+bright); d[i + k] = v < 0 ? 0 : v > 255 ? 255 : v; } }
+    ctx.putImageData(img, 0, 0); return cv;
+  }
+  function process(p, rewarp) {
+    if (rewarp || !p.warpCv) p.warpCv = warp(p);
+    const c = document.createElement('canvas'); c.width = p.warpCv.width; c.height = p.warpCv.height;
+    c.getContext('2d').drawImage(p.warpCv, 0, 0);
+    p.outCv = applyFilter(c, p.filter, p.bright, p.contrast);
+    p.out = p.outCv.toDataURL('image/jpeg', 0.92);
+    updatePreview(); renderThumbs();
+  }
+
+  /* ---------- views ---------- */
+  App.RENDER.scanner = function () {
+    const el = byId('v-scanner');
+    el.innerHTML = '<div class="band"><div class="wrap sc-wrap">'
+      + '<div><h2>AI Paper Scanner</h2><p class="sc-intro">Add pages from images, a PDF, or your phone camera. Drag the corners to crop, straighten the page, remove shadows, and sharpen the text, then save the clean pages as a PDF or images. This tool does not change your question bank.</p></div>'
+      + '<div class="sc-sources">'
+      + '<label class="sc-src">+ Add images<input id="scImg" type="file" accept="image/jpeg,image/png,image/jpg" multiple></label>'
+      + '<label class="sc-src alt">Use camera<input id="scCam" type="file" accept="image/*" capture="environment"></label>'
+      + '<label class="sc-src alt">Add PDF<input id="scPdf" type="file" accept="application/pdf"></label>'
+      + '<span id="scBusy"></span></div>'
+      + '<div id="scBody"></div></div></div>';
+    bindSources();
+    /* one click listener for the whole scanner body; renderBody() only swaps its contents */
+    byId('scBody').addEventListener('click', onAction);
+    renderBody();
+  };
+
+  function bindSources() {
+    const onFiles = async (files) => {
+      if (!files || !files.length) return; busy(true);
+      try { for (const f of files) { if (f.type === 'application/pdf' || /\.pdf$/i.test(f.name || '')) await addPdf(f); else { const cv = await fileToCanvas(f); addCanvasPage(cv, f.name || 'photo'); } } }
+      catch (e) { App.toast('Could not read that file.'); }
+      finally { busy(false); }
+    };
+    byId('scImg').addEventListener('change', (e) => { onFiles([...e.target.files]); e.target.value = ''; });
+    byId('scCam').addEventListener('change', (e) => { onFiles([...e.target.files]); e.target.value = ''; });
+    byId('scPdf').addEventListener('change', (e) => { onFiles([...e.target.files]); e.target.value = ''; });
+  }
+
+  function renderBody() {
+    const body = byId('scBody'); if (!body) return;
+    if (!SC.pages.length) { body.innerHTML = '<div class="sc-empty">No pages yet. Add images, a PDF, or use your phone camera to start a scan.</div>'; return; }
+    const p = SC.pages[SC.cur];
+    body.innerHTML = '<div class="sc-pages" id="scThumbs"></div>'
+      + '<div class="sc-main">'
+      + '<div class="sc-panel"><h4>Adjust and straighten</h4><div class="sc-stage"><canvas id="scStage"></canvas></div>'
+      + '<div class="sc-controls">'
+      + '<button class="btn sm alt" data-sca="rotL" type="button">Rotate left</button>'
+      + '<button class="btn sm alt" data-sca="rotR" type="button">Rotate right</button>'
+      + '<button class="btn sm alt" data-sca="auto" type="button">Auto detect</button>'
+      + '<button class="btn sm alt" data-sca="reset" type="button">Full page</button></div></div>'
+      + '<div class="sc-panel"><h4>Clean preview</h4><div class="sc-prev"><img id="scPrev" alt="Cleaned page"></div>'
+      + '<div class="sc-controls">'
+      + '<label class="sc-field">Enhance<select id="scFilter">'
+      + '<option value="magic">Magic colour (shadows removed)</option>'
+      + '<option value="bw">Black and white document</option>'
+      + '<option value="grayscale">Grayscale</option>'
+      + '<option value="color">Original colour</option></select></label>'
+      + '<label class="sc-slider">Brightness<input id="scBright" type="range" min="-80" max="80" value="0"></label>'
+      + '<label class="sc-slider">Contrast<input id="scContrast" type="range" min="-60" max="80" value="0"></label></div></div></div>'
+      + '<div class="sc-export"><button class="btn red" data-sca="pdf" type="button">Download all as PDF</button>'
+      + '<button class="btn alt" data-sca="png" type="button">Download this page</button>'
+      + '<span class="sc-note" id="scMsg"></span></div>';
+    byId('scFilter').value = p.filter; byId('scBright').value = p.bright; byId('scContrast').value = p.contrast;
+    bindEditor();
+    renderThumbs(); drawStage(); updatePreview();
+  }
+
+  function renderThumbs() {
+    const t = byId('scThumbs'); if (!t) return;
+    t.innerHTML = SC.pages.map((p, i) => '<div class="sc-thumb' + (i === SC.cur ? ' cur' : '') + '" data-scgo="' + i + '"><span class="n">' + (i + 1) + '</span><button class="x" data-scdel="' + i + '" type="button" aria-label="Remove">x</button><img src="' + (p.out || '') + '" alt="Page ' + (i + 1) + '"></div>').join('');
+  }
+  function updatePreview() { const im = byId('scPrev'); const p = SC.pages[SC.cur]; if (im && p) im.src = p.out; }
+
+  function drawStage() {
+    const p = SC.pages[SC.cur], cv = byId('scStage'); if (!cv || !p) return;
+    const maxW = Math.min(900, (cv.parentElement.clientWidth || 880));
+    const sc = Math.min(1, maxW / p.w), W = Math.round(p.w * sc), H = Math.round(p.h * sc);
+    cv.width = W; cv.height = H; cv._sc = sc;
+    const c = cv.getContext('2d'); c.clearRect(0, 0, W, H); c.drawImage(p.img, 0, 0, W, H);
+    const q = p.corners.map((pt) => [pt[0] * sc, pt[1] * sc]);
+    c.lineWidth = 2; c.strokeStyle = '#c8102e'; c.fillStyle = 'rgba(200,16,46,.10)';
+    c.beginPath(); c.moveTo(q[0][0], q[0][1]); for (let i = 1; i < 4; i++) c.lineTo(q[i][0], q[i][1]); c.closePath(); c.fill(); c.stroke();
+    c.fillStyle = '#fff';
+    for (const pt of q) { c.beginPath(); c.arc(pt[0], pt[1], 9, 0, 7); c.fill(); c.stroke(); }
+  }
+
+  function stageXY(e, cv) { const r = cv.getBoundingClientRect(), ds = cv.width / r.width, sc = cv._sc; return [(e.clientX - r.left) * ds / sc, (e.clientY - r.top) * ds / sc]; }
+  function bindEditor() {
+    const cv = byId('scStage');
+    cv.addEventListener('pointerdown', (e) => {
+      const p = SC.pages[SC.cur], xy = stageXY(e, cv); let best = -1, bd = 1e9;
+      p.corners.forEach((pt, i) => { const d = Math.hypot(pt[0] - xy[0], pt[1] - xy[1]); if (d < bd) { bd = d; best = i; } });
+      if (bd < 40 / cv._sc) { drag = best; cv.setPointerCapture(e.pointerId); }
+    });
+    cv.addEventListener('pointermove', (e) => {
+      if (drag === null) return; const p = SC.pages[SC.cur]; let xy = stageXY(e, cv);
+      p.corners[drag] = [Math.max(0, Math.min(p.w, xy[0])), Math.max(0, Math.min(p.h, xy[1]))]; drawStage();
+    });
+    const end = () => { if (drag !== null) { drag = null; process(SC.pages[SC.cur], true); } };
+    cv.addEventListener('pointerup', end); cv.addEventListener('pointercancel', end);
+    byId('scFilter').addEventListener('change', (e) => { SC.pages[SC.cur].filter = e.target.value; process(SC.pages[SC.cur], false); });
+    let bt; const deb = (fn) => { clearTimeout(bt); bt = setTimeout(fn, 110); };
+    byId('scBright').addEventListener('input', (e) => { const v = +e.target.value; deb(() => { SC.pages[SC.cur].bright = v; process(SC.pages[SC.cur], false); }); });
+    byId('scContrast').addEventListener('input', (e) => { const v = +e.target.value; deb(() => { SC.pages[SC.cur].contrast = v; process(SC.pages[SC.cur], false); }); });
+  }
+
+  function onAction(e) {
+    const t = e.target.closest('[data-sca],[data-scgo],[data-scdel]'); if (!t) return;
+    if (t.dataset.scdel !== undefined) { const i = +t.dataset.scdel; SC.pages.splice(i, 1); if (SC.cur >= SC.pages.length) SC.cur = SC.pages.length - 1; renderBody(); return; }
+    if (t.dataset.scgo !== undefined) { SC.cur = +t.dataset.scgo; renderBody(); return; }
+    const a = t.dataset.sca;
+    if (a === 'rotL') rotate(-1);
+    else if (a === 'rotR') rotate(1);
+    else if (a === 'auto') { autoDetect(SC.pages[SC.cur]); process(SC.pages[SC.cur], true); drawStage(); }
+    else if (a === 'reset') { const p = SC.pages[SC.cur]; p.corners = defaultCorners(p.w, p.h); process(p, true); drawStage(); }
+    else if (a === 'pdf') exportPdf();
+    else if (a === 'png') exportPng();
+  }
+
+  /* ---------- export ---------- */
+  async function getDownloads() { try { return window.claude && window.claude.use ? await window.claude.use('downloads') : null; } catch (e) { return null; } }
+  function browserDownload(filename, data) {
+    try {
+      const blob = data instanceof Blob ? data : new Blob([data]);
+      const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = filename;
+      document.body.appendChild(a); a.click();
+      setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 20000);
+      msg('Downloading ' + filename, true); return true;
+    } catch (e) { return false; }
+  }
+  async function save(filename, data) {
+    const dl = await getDownloads();
+    if (dl) {
+      try { await dl.save({ filename, data }); msg('Saved ' + filename, true); return; }
+      catch (e) { if (e && e.code === 'declined') { msg('Save cancelled.'); return; } }
+    }
+    if (!browserDownload(filename, data)) msg('Could not save the file.');
+  }
+  async function exportPdf() {
+    if (!SC.pages.length) return;
+    const J = window.jspdf && window.jspdf.jsPDF; if (!J) { msg('The PDF tool is still loading. Try again in a moment.'); return; }
+    msg('Building the PDF…');
+    const doc = new J({ unit: 'pt', format: 'a4' });
+    const pw = doc.internal.pageSize.getWidth(), ph = doc.internal.pageSize.getHeight();
+    for (let i = 0; i < SC.pages.length; i++) {
+      const cv = SC.pages[i].outCv; const r = Math.min(pw / cv.width, ph / cv.height), w = cv.width * r, h = cv.height * r;
+      if (i > 0) doc.addPage();
+      doc.addImage(SC.pages[i].out, 'JPEG', (pw - w) / 2, (ph - h) / 2, w, h);
+    }
+    await save('kpsc-scan.pdf', doc.output('blob'));
+  }
+  function exportPng() {
+    const p = SC.pages[SC.cur]; if (!p) return;
+    p.outCv.toBlob((b) => { if (b) save('page-' + (SC.cur + 1) + '.png', b); }, 'image/png');
+  }
+
+  window.addEventListener('resize', () => { if (App.view === 'scanner') drawStage(); });
+})();
+</script>
+
+</body>
+</html>
